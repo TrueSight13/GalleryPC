@@ -1,0 +1,45 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "GalleryPC",
+  "version": "1.6.0",
+  "identifier": "com.gallerypc.app",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["**"]
+      }
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "fileAssociations": [
+      {
+        "ext": [
+          "jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "ico", "tif", "tiff",
+          "heic", "heif", "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2",
+          "mp4", "m4v", "webm", "mov", "mkv", "avi", "wmv", "flv", "ts", "3gp"
+        ],
+        "name": "GalleryPC Media File",
+        "description": "Photo or video file opened with GalleryPC",
+        "role": "Viewer"
+      }
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  }
+}

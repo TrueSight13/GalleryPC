@@ -1,0 +1,1205 @@
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { create } from "zustand";
+import {
+  addWatchedFolders,
+  type ArchiveItem,
+  clipboardCheckPasteConflicts,
+  clipboardCopy,
+  clipboardCut,
+  clipboardHasFiles,
+  clipboardPaste,
+  type ConflictEntry,
+  type ConflictResolutionChoice,
+  fileCheckConflicts,
+  fileCreateFolder,
+  fileDelete,
+  fileExtractArchives,
+  fileMoveOrCopy,
+  fileRename,
+  getAppInfo,
+  isTauriEnv,
+  listFolderChildren,
+  listSiblingMedia,
+  listSpecificMedia,
+  listWatchedFolders,
+  type MediaItem,
+  queryMedia,
+  queryTempFolder,
+  removeWatchedFolder,
+  reorderWatchedFolders,
+  rescanFolders,
+  type ScanProgress,
+  type SubfolderNode,
+  toggleFavorite,
+  type WatchedFolder,
+} from "@/lib/tauri";
+import { useAppStore } from "@/stores/appStore";
+
+export interface ContextMenuState {
+  x: number;
+  y: number;
+  kind:
+    | "media"
+    | "subfolder"
+    | "archive"
+    | "sidebar-folder"
+    | "sidebar-this-pc"
+    | "empty";
+  item?: MediaItem;
+  subfolder?: SubfolderNode;
+  archive?: ArchiveItem;
+  sidebarFolder?: {
+    path: string;
+    name: string;
+    isRoot?: boolean;
+    rootId?: string;
+    isExpanded?: boolean;
+    canExpand?: boolean;
+    isPinned?: boolean;
+  };
+}
+
+export type FolderPickerMode =
+  | null
+  | { mode: "paste" }
+  | { mode: "move"; paths: string[] };
+
+export type PendingDeleteRequest =
+  | { kind: "recycle"; paths: string[] }
+  | { kind: "permanent"; paths: string[] }
+  | { kind: "remove_roots"; folderIds: string[]; names: string[] };
+
+export interface ToastMessage {
+  id: number;
+  text: string;
+  tone: "info" | "error";
+}
+
+export type FolderDragHoverTarget =
+  | null
+  | { kind: "thispc"; path: string; position: "before" | "after" }
+  | { kind: "pin-zone" }
+  | { kind: "pin-item"; path: string; position: "before" | "after" };
+
+export interface FolderDragState {
+  kind: "thispc" | "folder" | "pin";
+  sourcePath: string;
+  sourceName: string;
+  x: number;
+  y: number;
+  hoverTarget: FolderDragHoverTarget;
+}
+
+export interface PendingFolderDrop {
+  folderPaths: string[];
+  targetDir: string | null;
+  targetName: string;
+  isThisPcTarget: boolean;
+  ctrl: boolean;
+  shift: boolean;
+}
+
+export interface PendingConflictBatch {
+  kind: "paste" | "move_or_copy";
+  sourcePaths: string[];
+  targetDir: string;
+  isMove: boolean;
+  conflicts: ConflictEntry[];
+}
+
+interface GalleryState {
+  appVersion: string;
+  folders: WatchedFolder[];
+  folderChildren: Record<string, SubfolderNode[]>;
+  expandedFolders: Record<string, boolean>;
+  items: MediaItem[];
+  subfolders: SubfolderNode[];
+  archives: ArchiveItem[];
+  availableExtensions: string[];
+  totalCount: number;
+  loading: boolean;
+  scanning: boolean;
+  scanProgress: ScanProgress | null;
+
+  selectedPaths: Set<string>;
+  anchorIndex: number | null;
+  anchorPath: string | null;
+  focusPath: string | null;
+  tabSelections: Record<
+    string,
+    {
+      paths: string[];
+      anchorPath: string | null;
+      focusPath: string | null;
+      anchorIndex: number | null;
+    }
+  >;
+  cutPaths: Set<string>;
+
+  lightboxIndex: number | null;
+  quickLookIndex: number | null;
+  looseFileMode: boolean;
+  tempFolderRoot: string | null;
+  contextMenu: ContextMenuState | null;
+  renameTarget: { path: string; currentName: string } | null;
+  newFolderParent: string | null;
+  confirmDelete: PendingDeleteRequest | null;
+  folderPicker: FolderPickerMode;
+  addFolderModalOpen: boolean;
+  addFolderModalSource: "sidebar" | "fab";
+  addFolderModalTab: "this_pc" | "temp";
+  addFolderDragHover: boolean;
+  stagedAddFolders: string[];
+  pendingFolderDrop: PendingFolderDrop | null;
+  pendingConflict: PendingConflictBatch | null;
+  nativeDropTargetPath: string | null;
+  nativeDropTargetTabId: string | null;
+  nativePinDropOver: boolean;
+  folderDrag: FolderDragState | null;
+  toast: ToastMessage | null;
+
+  showToast: (text: string, tone?: "info" | "error") => void;
+  loadAppVersion: () => Promise<void>;
+  refreshFolders: () => Promise<void>;
+  refreshQuery: () => Promise<void>;
+  toggleFolderExpanded: (folderPath: string) => Promise<void>;
+  expandAllThisPcFolders: () => Promise<void>;
+  collapseAllThisPcFolders: () => void;
+  addFolders: (paths: string[]) => Promise<void>;
+  removeFolder: (id: string) => Promise<void>;
+  reorderThisPcFolders: (
+    sourcePath: string,
+    targetPath: string,
+    position?: "before" | "after",
+  ) => Promise<void>;
+  swapThisPcFoldersLocal: (fromIndex: number, toIndex: number) => void;
+  commitThisPcFolderOrder: () => Promise<void>;
+  rescanAll: () => Promise<void>;
+
+  selectSingle: (path: string, index: number) => void;
+  toggleSelect: (path: string, index: number) => void;
+  selectRange: (index: number) => void;
+  selectRangeToPath: (
+    targetPath: string,
+    additive?: boolean,
+    customOrder?: string[],
+  ) => void;
+  toggleGroupSelection: (paths: string[]) => void;
+  setSelectionSet: (paths: Set<string>, anchor?: number | null) => void;
+  selectAll: () => void;
+  clearSelection: () => void;
+  switchTabSelection: (fromTabId: string, toTabId: string) => void;
+
+  setLightboxIndex: (index: number | null) => void;
+  setQuickLookIndex: (index: number | null) => void;
+  openLooseFile: (filePath: string) => Promise<void>;
+  openLooseFiles: (filePaths: string[]) => Promise<void>;
+  openTempFolder: (folderPath: string) => void;
+  openTempFolderInNewTab: (folderPath: string) => void;
+  clearTempFolder: () => void;
+  setContextMenu: (menu: ContextMenuState | null) => void;
+  setRenameTarget: (target: { path: string; currentName: string } | null) => void;
+  setNewFolderParent: (parent: string | null) => void;
+  setConfirmDelete: (req: PendingDeleteRequest | null) => void;
+  setFolderPicker: (mode: FolderPickerMode) => void;
+  setAddFolderModalOpen: (open: boolean, source?: "sidebar" | "fab") => void;
+  setAddFolderModalTab: (tab: "this_pc" | "temp") => void;
+  setAddFolderDragHover: (active: boolean) => void;
+  appendStagedAddFolders: (paths: string[]) => void;
+  removeStagedAddFolder: (path: string) => void;
+  clearStagedAddFolders: () => void;
+  setPendingFolderDrop: (drop: PendingFolderDrop | null) => void;
+  setPendingConflict: (batch: PendingConflictBatch | null) => void;
+  executeResolvedConflict: (
+    batch: PendingConflictBatch,
+    resolutions: Record<string, ConflictResolutionChoice>,
+  ) => Promise<number>;
+  setNativeDropTargetPath: (path: string | null) => void;
+  setNativeDropTargetTabId: (tabId: string | null) => void;
+  setNativePinDropOver: (active: boolean) => void;
+  setFolderDrag: (drag: FolderDragState | null) => void;
+  setScanProgress: (progress: ScanProgress | null) => void;
+
+  copyPaths: (paths: string[]) => Promise<void>;
+  cutSelectedPaths: (paths: string[]) => Promise<void>;
+  pasteInto: (targetDir?: string) => Promise<void>;
+  toggleFavoritePaths: (paths: string[], nextFav: boolean) => Promise<void>;
+  renamePath: (oldPath: string, newName: string) => Promise<void>;
+  createFolderIn: (parentDir: string, name: string) => Promise<void>;
+  deletePaths: (paths: string[], permanent: boolean) => Promise<void>;
+  extractArchivePaths: (
+    paths: string[],
+    intoSubfolder: boolean,
+  ) => Promise<void>;
+  moveOrCopyPaths: (
+    sourcePaths: string[],
+    targetDir: string,
+    isMove: boolean,
+  ) => Promise<boolean>;
+}
+
+let toastTimer: number | undefined;
+let querySeq = 0;
+let looseSeq = 0;
+
+function isWithinPath(target: string, root: string): boolean {
+  const t = target.trim().replace(/[\\/]+$/, "").toLowerCase();
+  const r = root.trim().replace(/[\\/]+$/, "").toLowerCase();
+  if (!t || !r) return false;
+  return t === r || t.startsWith(`${r}\\`);
+}
+
+export const useGalleryStore = create<GalleryState>((set, get) => ({
+  appVersion: "1.1.0",
+  folders: [],
+  folderChildren: {},
+  expandedFolders: {},
+  items: [],
+  subfolders: [],
+  archives: [],
+  availableExtensions: [],
+  totalCount: 0,
+  loading: false,
+  scanning: false,
+  scanProgress: null,
+
+  selectedPaths: new Set(),
+  anchorIndex: null,
+  anchorPath: null,
+  focusPath: null,
+  tabSelections: {},
+  cutPaths: new Set(),
+
+  lightboxIndex: null,
+  quickLookIndex: null,
+  looseFileMode: false,
+  tempFolderRoot: null,
+  contextMenu: null,
+  renameTarget: null,
+  newFolderParent: null,
+  confirmDelete: null,
+  folderPicker: null,
+  addFolderModalOpen: false,
+  addFolderModalSource: "sidebar",
+  addFolderModalTab: "this_pc",
+  addFolderDragHover: false,
+  stagedAddFolders: [],
+  pendingFolderDrop: null,
+  pendingConflict: null,
+  nativeDropTargetPath: null,
+  nativeDropTargetTabId: null,
+  nativePinDropOver: false,
+  folderDrag: null,
+  toast: null,
+
+  showToast: (text, tone = "info") => {
+    const id = Date.now();
+    set({ toast: { id, text, tone } });
+    if (toastTimer) window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => {
+      if (get().toast?.id === id) set({ toast: null });
+    }, 3200);
+  },
+
+  loadAppVersion: async () => {
+    try {
+      const info = await getAppInfo();
+      if (info.appVersion) set({ appVersion: info.appVersion });
+    } catch {
+      // keep fallback version
+    }
+  },
+
+  refreshFolders: async () => {
+    const folders = await listWatchedFolders();
+    const app = useAppStore.getState();
+
+    // Verify persisted activeFolderPath still belongs to a watched folder or active tab's temp folder
+    if (app.activeNav === "folder" && app.activeFolderPath) {
+      const activeTab = app.tabs.find((t) => t.id === app.activeTabId);
+      const tempRoot = activeTab?.tempFolderRoot ?? get().tempFolderRoot;
+      const inTemp = !!tempRoot && isWithinPath(app.activeFolderPath, tempRoot);
+      const stillValid =
+        inTemp ||
+        folders.some((f) => isWithinPath(app.activeFolderPath!, f.path));
+      if (!stillValid) {
+        app.setActiveView("all", null, null);
+      }
+    }
+
+    // Refresh any currently expanded tree nodes (persisted in appStore)
+    const expanded = app.sidebarExpandedFolders;
+    const nextChildren: Record<string, SubfolderNode[]> = { ...get().folderChildren };
+    await Promise.all(
+      Object.entries(expanded)
+        .filter(([, isOpen]) => isOpen)
+        .map(async ([path]) => {
+          try {
+            nextChildren[path] = await listFolderChildren(path);
+          } catch {
+            // ignore inaccessible folder
+          }
+        }),
+    );
+
+    set({ folders, folderChildren: nextChildren });
+  },
+
+  refreshQuery: async () => {
+    if (get().looseFileMode) return;
+    const mySeq = ++querySeq;
+    const app = useAppStore.getState();
+    const { folders } = get();
+    const activeTab = app.tabs.find((t) => t.id === app.activeTabId);
+    const tempFolderRoot = activeTab?.tempFolderRoot ?? null;
+    const isWatchedFolder =
+      app.activeNav === "folder" &&
+      !!app.activeFolderPath &&
+      folders.some((f) => isWithinPath(app.activeFolderPath!, f.path));
+    const isTempFolder =
+      app.activeNav === "folder" &&
+      !!app.activeFolderPath &&
+      !!tempFolderRoot &&
+      isWithinPath(app.activeFolderPath, tempFolderRoot) &&
+      !isWatchedFolder;
+
+    if (get().tempFolderRoot !== (isTempFolder ? tempFolderRoot : null)) {
+      set({ tempFolderRoot: isTempFolder ? tempFolderRoot : null });
+    }
+
+    set({ loading: true });
+    try {
+      const queryPayload = {
+        view: app.activeNav,
+        folderPath: app.activeFolderPath,
+        recursive: app.recursiveFolderView,
+        search: app.searchQuery,
+        datePresets: app.datePresets,
+        dateAxis: app.dateAxis,
+        mediaTypes: app.mediaTypes,
+        extensions: app.extensions,
+        sizeBuckets: app.sizeBuckets,
+        favoritesOnly: app.favoritesOnly,
+        sortField: app.sortField,
+        sortDir: app.sortDirection,
+      };
+      const result = isTempFolder
+        ? await queryTempFolder(queryPayload)
+        : await queryMedia(queryPayload);
+
+      // Discard stale responses or avoid overwriting Open With loose-file Lightbox items
+      if (mySeq !== querySeq) {
+        return;
+      }
+      if (get().looseFileMode) {
+        set({ loading: false });
+        return;
+      }
+
+      // Prune selection only when items are actually selected (avoid allocating 25k+ Sets otherwise)
+      const prevSel = get().selectedPaths;
+      const prevAnchor = get().anchorPath;
+      const prevFocus = get().focusPath;
+      const prevAnchorIndex = get().anchorIndex;
+      let nextSel = prevSel;
+      let nextAnchor = prevAnchor;
+      let nextFocus = prevFocus;
+      let nextAnchorIndex = prevAnchorIndex;
+      if (prevSel.size > 0 || prevAnchor !== null || prevFocus !== null) {
+        const validPaths = new Set<string>();
+        for (const it of result.items) validPaths.add(it.path);
+        for (const a of result.archives ?? []) validPaths.add(a.path);
+        for (const sf of result.subfolders ?? []) validPaths.add(sf.path);
+        if (prevSel.size > 0) {
+          nextSel = new Set<string>();
+          for (const p of prevSel) {
+            if (validPaths.has(p)) nextSel.add(p);
+          }
+        }
+        nextAnchor = prevAnchor && validPaths.has(prevAnchor) ? prevAnchor : null;
+        nextFocus = prevFocus && validPaths.has(prevFocus) ? prevFocus : null;
+        if (nextSel.size === 0) {
+          nextAnchor = null;
+          nextFocus = null;
+          nextAnchorIndex = null;
+        }
+      }
+
+      // Clamp or close Lightbox & QuickLook if active item vanished
+      let nextLightbox = get().lightboxIndex;
+      if (nextLightbox !== null) {
+        if (result.items.length === 0) {
+          nextLightbox = null;
+        } else if (nextLightbox >= result.items.length) {
+          nextLightbox = result.items.length - 1;
+        }
+      }
+      let nextQuickLook = get().quickLookIndex;
+      if (nextQuickLook !== null) {
+        if (result.items.length === 0) {
+          nextQuickLook = null;
+        } else if (nextQuickLook >= result.items.length) {
+          nextQuickLook = result.items.length - 1;
+        }
+      }
+
+      set({
+        items: result.items,
+        subfolders: result.subfolders,
+        archives: result.archives ?? [],
+        availableExtensions: result.availableExtensions,
+        totalCount: result.totalCount,
+        selectedPaths: nextSel,
+        anchorPath: nextAnchor,
+        focusPath: nextFocus,
+        anchorIndex: nextAnchorIndex,
+        lightboxIndex: nextLightbox,
+        quickLookIndex: nextQuickLook,
+        loading: false,
+      });
+    } catch (err) {
+      if (mySeq === querySeq) {
+        set({ loading: false });
+        get().showToast(String(err), "error");
+      }
+    }
+  },
+
+  toggleFolderExpanded: async (folderPath) => {
+    const app = useAppStore.getState();
+    const isOpen = !!app.sidebarExpandedFolders[folderPath];
+    if (isOpen) {
+      app.setSidebarFolderExpanded(folderPath, false);
+      set((s) => ({
+        expandedFolders: { ...s.expandedFolders, [folderPath]: false },
+      }));
+      return;
+    }
+    const children = await listFolderChildren(folderPath);
+    app.setSidebarFolderExpanded(folderPath, true);
+    set((s) => ({
+      expandedFolders: { ...s.expandedFolders, [folderPath]: true },
+      folderChildren: { ...s.folderChildren, [folderPath]: children },
+    }));
+  },
+
+  expandAllThisPcFolders: async () => {
+    const folders = get().folders;
+    if (folders.length === 0) return;
+    useAppStore.getState().setSidebarThisPcOpen(true);
+
+    const results = await Promise.all(
+      folders.map(async (f) => {
+        try {
+          const children = await listFolderChildren(f.path);
+          return [f.path, children] as const;
+        } catch {
+          return [f.path, [] as SubfolderNode[]] as const;
+        }
+      }),
+    );
+
+    const nextChildren: Record<string, SubfolderNode[]> = {
+      ...get().folderChildren,
+    };
+    const nextExpanded: Record<string, boolean> = {
+      ...useAppStore.getState().sidebarExpandedFolders,
+    };
+    for (const [path, children] of results) {
+      nextChildren[path] = children;
+      if (children.length > 0) {
+        nextExpanded[path] = true;
+      }
+    }
+    useAppStore.getState().setSidebarExpandedFolders(nextExpanded);
+    set({ folderChildren: nextChildren, expandedFolders: nextExpanded });
+  },
+
+  collapseAllThisPcFolders: () => {
+    useAppStore.getState().setSidebarExpandedFolders({});
+    set({ expandedFolders: {} });
+  },
+
+  addFolders: async (paths) => {
+    if (paths.length === 0) return;
+    set({ scanning: true });
+    try {
+      const folders = await addWatchedFolders(paths);
+      set({ folders, scanning: false });
+      await get().refreshQuery();
+    } catch (err) {
+      set({ scanning: false });
+      get().showToast(String(err), "error");
+    }
+  },
+
+  removeFolder: async (id) => {
+    const app = useAppStore.getState();
+    const removed = get().folders.find((f) => f.id === id);
+    const folders = await removeWatchedFolder(id);
+    if (
+      removed &&
+      app.activeNav === "folder" &&
+      app.activeFolderPath &&
+      app.activeFolderPath.toLowerCase().startsWith(removed.path.toLowerCase())
+    ) {
+      app.setActiveView("all", null, null);
+    }
+    set({ folders });
+    await get().refreshQuery();
+  },
+
+  reorderThisPcFolders: async (sourcePath, targetPath, position = "before") => {
+    const srcKey = sourcePath.toLowerCase();
+    const dstKey = targetPath.toLowerCase();
+    if (srcKey === dstKey) return;
+
+    const app = useAppStore.getState();
+    const { subfolders, folders } = get();
+    const onThisPc = app.activeNav === "this_pc" && subfolders.length > 0;
+
+    let orderedPaths: string[] = [];
+    let nextSubfolders = subfolders;
+
+    if (onThisPc) {
+      const fromIdx = subfolders.findIndex((s) => s.path.toLowerCase() === srcKey);
+      if (fromIdx < 0) return;
+
+      nextSubfolders = subfolders.slice();
+      const [moved] = nextSubfolders.splice(fromIdx, 1);
+      const targetIdx = nextSubfolders.findIndex(
+        (s) => s.path.toLowerCase() === dstKey,
+      );
+      if (targetIdx < 0) return;
+      const insertIdx = position === "after" ? targetIdx + 1 : targetIdx;
+      nextSubfolders.splice(insertIdx, 0, moved);
+
+      orderedPaths = nextSubfolders.map((s) => s.path);
+      const seen = new Set(orderedPaths.map((p) => p.toLowerCase()));
+      for (const f of folders) {
+        const k = f.path.toLowerCase();
+        if (!seen.has(k)) {
+          seen.add(k);
+          orderedPaths.push(f.path);
+        }
+      }
+    } else {
+      const fromIdx = folders.findIndex((f) => f.path.toLowerCase() === srcKey);
+      if (fromIdx < 0) return;
+      const reordered = folders.slice();
+      const [moved] = reordered.splice(fromIdx, 1);
+      const targetIdx = reordered.findIndex(
+        (f) => f.path.toLowerCase() === dstKey,
+      );
+      if (targetIdx < 0) return;
+      const insertIdx = position === "after" ? targetIdx + 1 : targetIdx;
+      reordered.splice(insertIdx, 0, moved);
+      orderedPaths = reordered.map((f) => f.path);
+    }
+
+    const folderByKey = new Map(folders.map((f) => [f.path.toLowerCase(), f]));
+    const nextFolders: WatchedFolder[] = [];
+    for (const p of orderedPaths) {
+      const found = folderByKey.get(p.toLowerCase());
+      if (found) nextFolders.push(found);
+    }
+
+    // Optimistically sync both This PC grid and Sidebar immediately
+    set(onThisPc ? { subfolders: nextSubfolders, folders: nextFolders } : { folders: nextFolders });
+
+    try {
+      const saved = await reorderWatchedFolders(orderedPaths);
+      if (saved.length > 0) {
+        set({ folders: saved });
+      }
+      useAppStore.getState().setViewSortField("this_pc", null, "freeform");
+    } catch (err) {
+      get().showToast(String(err), "error");
+    }
+  },
+
+  swapThisPcFoldersLocal: (fromIndex, toIndex) => {
+    const { folders, subfolders } = get();
+    if (
+      fromIndex === toIndex ||
+      fromIndex < 0 ||
+      toIndex < 0 ||
+      fromIndex >= folders.length ||
+      toIndex >= folders.length
+    ) {
+      return;
+    }
+    const nextFolders = folders.slice();
+    const [moved] = nextFolders.splice(fromIndex, 1);
+    nextFolders.splice(toIndex, 0, moved);
+
+    const app = useAppStore.getState();
+    const onThisPc = app.activeNav === "this_pc" && subfolders.length > 0;
+    if (onThisPc) {
+      const subByKey = new Map(subfolders.map((s) => [s.path.toLowerCase(), s]));
+      const nextSubfolders: SubfolderNode[] = [];
+      for (const f of nextFolders) {
+        const match = subByKey.get(f.path.toLowerCase());
+        if (match) nextSubfolders.push(match);
+      }
+      set({ folders: nextFolders, subfolders: nextSubfolders });
+    } else {
+      set({ folders: nextFolders });
+    }
+  },
+
+  commitThisPcFolderOrder: async () => {
+    const orderedPaths = get().folders.map((f) => f.path);
+    if (orderedPaths.length === 0) return;
+    try {
+      const saved = await reorderWatchedFolders(orderedPaths);
+      if (saved.length > 0) {
+        set({ folders: saved });
+      }
+      useAppStore.getState().setViewSortField("this_pc", null, "freeform");
+    } catch (err) {
+      get().showToast(String(err), "error");
+    }
+  },
+
+  rescanAll: async () => {
+    set({ scanning: true });
+    try {
+      await rescanFolders();
+      await get().refreshFolders();
+      await get().refreshQuery();
+    } finally {
+      set({ scanning: false });
+    }
+  },
+
+  selectSingle: (path, index) => {
+    set({
+      selectedPaths: new Set([path]),
+      anchorIndex: index >= 0 ? index : null,
+      anchorPath: path,
+      focusPath: path,
+    });
+  },
+
+  toggleSelect: (path, index) => {
+    const next = new Set(get().selectedPaths);
+    if (next.has(path)) {
+      next.delete(path);
+    } else {
+      next.add(path);
+    }
+    set({
+      selectedPaths: next,
+      anchorIndex: index >= 0 ? index : get().anchorIndex,
+      anchorPath: path,
+      focusPath: path,
+    });
+  },
+
+  selectRange: (index) => {
+    const { items } = get();
+    if (items[index]) {
+      get().selectRangeToPath(items[index].path);
+    }
+  },
+
+  selectRangeToPath: (targetPath, additive = false, customOrder) => {
+    const { archives, subfolders, items, anchorPath, selectedPaths } = get();
+    let ordered: string[];
+    if (customOrder && customOrder.length > 0) {
+      ordered = customOrder;
+    } else {
+      const totalLen = archives.length + subfolders.length + items.length;
+      ordered = new Array(totalLen);
+      let pos = 0;
+      for (let i = 0; i < archives.length; i++) ordered[pos++] = archives[i].path;
+      for (let i = 0; i < subfolders.length; i++) ordered[pos++] = subfolders[i].path;
+      for (let i = 0; i < items.length; i++) ordered[pos++] = items[i].path;
+    }
+
+    const endIdx = ordered.indexOf(targetPath);
+    if (endIdx < 0) return;
+    const startIdx = anchorPath ? ordered.indexOf(anchorPath) : endIdx;
+    const resolvedStart = startIdx >= 0 ? startIdx : endIdx;
+    const low = Math.min(resolvedStart, endIdx);
+    const high = Math.max(resolvedStart, endIdx);
+    const next = additive ? new Set<string>(selectedPaths) : new Set<string>();
+    for (let i = low; i <= high; i++) {
+      next.add(ordered[i]);
+    }
+    set({
+      selectedPaths: next,
+      anchorPath: ordered[resolvedStart],
+      focusPath: targetPath,
+    });
+  },
+
+  toggleGroupSelection: (paths) => {
+    if (paths.length === 0) return;
+    const prev = get().selectedPaths;
+    const allSelected = paths.every((p) => prev.has(p));
+    const next = new Set(prev);
+    if (allSelected) {
+      for (const p of paths) next.delete(p);
+    } else {
+      for (const p of paths) next.add(p);
+    }
+    set({ selectedPaths: next });
+  },
+
+  setSelectionSet: (paths, anchor) => {
+    set((s) => {
+      let firstPath: string | null = null;
+      let lastPath: string | null = null;
+      for (const p of paths) {
+        if (!firstPath) firstPath = p;
+        lastPath = p;
+      }
+      const nextAnchorPath =
+        s.anchorPath && paths.has(s.anchorPath) ? s.anchorPath : firstPath;
+      const nextFocusPath =
+        s.focusPath && paths.has(s.focusPath) ? s.focusPath : lastPath;
+      return {
+        selectedPaths: paths,
+        anchorIndex: anchor !== undefined ? anchor : s.anchorIndex,
+        anchorPath: nextAnchorPath,
+        focusPath: nextFocusPath,
+      };
+    });
+  },
+
+  selectAll: () => {
+    const { archives, subfolders, items } = get();
+    const isThisPc = useAppStore.getState().activeNav === "this_pc";
+    const all = new Set<string>();
+    let firstPath: string | null = null;
+    let lastPath: string | null = null;
+    for (let i = 0; i < archives.length; i++) {
+      if (!firstPath) firstPath = archives[i].path;
+      lastPath = archives[i].path;
+      all.add(archives[i].path);
+    }
+    if (!isThisPc) {
+      for (let i = 0; i < subfolders.length; i++) {
+        if (!firstPath) firstPath = subfolders[i].path;
+        lastPath = subfolders[i].path;
+        all.add(subfolders[i].path);
+      }
+    }
+    for (let i = 0; i < items.length; i++) {
+      if (!firstPath) firstPath = items[i].path;
+      lastPath = items[i].path;
+      all.add(items[i].path);
+    }
+    set({
+      selectedPaths: all,
+      anchorIndex: items.length > 0 ? 0 : null,
+      anchorPath: firstPath,
+      focusPath: lastPath,
+    });
+  },
+
+  clearSelection: () => {
+    set({
+      selectedPaths: new Set(),
+      anchorIndex: null,
+      anchorPath: null,
+      focusPath: null,
+    });
+  },
+
+  switchTabSelection: (fromTabId, toTabId) => {
+    if (fromTabId === toTabId) return;
+    const {
+      selectedPaths,
+      anchorPath,
+      focusPath,
+      anchorIndex,
+      tabSelections,
+    } = get();
+    const nextTabSelections = {
+      ...tabSelections,
+      [fromTabId]: {
+        paths: [...selectedPaths],
+        anchorPath,
+        focusPath,
+        anchorIndex,
+      },
+    };
+    const target = nextTabSelections[toTabId];
+    set({
+      tabSelections: nextTabSelections,
+      selectedPaths: new Set(target?.paths ?? []),
+      anchorPath: target?.anchorPath ?? null,
+      focusPath: target?.focusPath ?? null,
+      anchorIndex: target?.anchorIndex ?? null,
+    });
+  },
+
+  setLightboxIndex: (lightboxIndex) => {
+    const wasLoose = get().looseFileMode;
+    if (lightboxIndex === null && wasLoose) {
+      if (isTauriEnv()) {
+        void getCurrentWindow().close();
+        return;
+      }
+      set({ lightboxIndex: null, looseFileMode: false });
+      void get().refreshQuery();
+    } else {
+      set({
+        lightboxIndex,
+        ...(lightboxIndex !== null ? { quickLookIndex: null } : {}),
+      });
+    }
+  },
+  setQuickLookIndex: (quickLookIndex) => set({ quickLookIndex }),
+  openLooseFile: async (filePath) => {
+    await get().openLooseFiles([filePath]);
+  },
+  openLooseFiles: async (filePaths) => {
+    const clean = filePaths.filter(Boolean);
+    if (clean.length === 0) return;
+    const mySeq = ++looseSeq;
+    set({ looseFileMode: true });
+
+    if (clean.length === 1) {
+      const siblings = await listSiblingMedia(clean[0]);
+      if (mySeq !== looseSeq) return;
+      if (siblings.length === 0) {
+        set({ looseFileMode: false });
+        return;
+      }
+      const key = clean[0].toLowerCase();
+      const idx = Math.max(
+        0,
+        siblings.findIndex((it) => it.path.toLowerCase() === key),
+      );
+      set({
+        items: siblings,
+        lightboxIndex: idx,
+        looseFileMode: true,
+        loading: false,
+      });
+      return;
+    }
+
+    const specific = await listSpecificMedia(clean);
+    if (mySeq !== looseSeq) return;
+    if (specific.length === 0) {
+      set({ looseFileMode: false });
+      return;
+    }
+    set({
+      items: specific,
+      lightboxIndex: 0,
+      looseFileMode: true,
+      loading: false,
+    });
+  },
+  openTempFolder: (folderPath) => {
+    set({ tempFolderRoot: folderPath });
+    const app = useAppStore.getState();
+    app.setActiveView("folder", null, folderPath);
+    app.setActiveTabTempRoot(folderPath);
+  },
+  openTempFolderInNewTab: (folderPath) => {
+    set({ tempFolderRoot: folderPath });
+    useAppStore.getState().openNewTab("folder", null, folderPath, folderPath, true);
+  },
+  clearTempFolder: () => {
+    set({ tempFolderRoot: null });
+    useAppStore.getState().setActiveTabTempRoot(null);
+  },
+  setContextMenu: (contextMenu) => set({ contextMenu }),
+  setRenameTarget: (renameTarget) => set({ renameTarget }),
+  setNewFolderParent: (newFolderParent) => set({ newFolderParent }),
+  setConfirmDelete: (confirmDelete) => set({ confirmDelete }),
+  setFolderPicker: (folderPicker) => set({ folderPicker }),
+  setAddFolderModalOpen: (addFolderModalOpen, source) =>
+    set((s) => ({
+      addFolderModalOpen,
+      addFolderModalSource: addFolderModalOpen
+        ? (source ?? "sidebar")
+        : s.addFolderModalSource,
+      addFolderDragHover: false,
+      ...(addFolderModalOpen
+        ? {}
+        : { stagedAddFolders: [], addFolderModalTab: "this_pc" as const }),
+    })),
+  setAddFolderModalTab: (addFolderModalTab) => set({ addFolderModalTab }),
+  setAddFolderDragHover: (addFolderDragHover) => set({ addFolderDragHover }),
+  appendStagedAddFolders: (paths) =>
+    set((s) => {
+      const existing = new Set([
+        ...s.folders.map((f) => f.path.toLowerCase()),
+        ...s.stagedAddFolders.map((p) => p.toLowerCase()),
+      ]);
+      const next = [...s.stagedAddFolders];
+      for (const raw of paths) {
+        const clean = raw.trim();
+        if (!clean) continue;
+        const key = clean.toLowerCase();
+        if (!existing.has(key)) {
+          existing.add(key);
+          next.push(clean);
+        }
+      }
+      return { stagedAddFolders: next };
+    }),
+  removeStagedAddFolder: (path) =>
+    set((s) => ({
+      stagedAddFolders: s.stagedAddFolders.filter(
+        (p) => p.toLowerCase() !== path.toLowerCase(),
+      ),
+    })),
+  clearStagedAddFolders: () => set({ stagedAddFolders: [] }),
+  setPendingFolderDrop: (pendingFolderDrop) => set({ pendingFolderDrop }),
+  setPendingConflict: (pendingConflict) => set({ pendingConflict }),
+  executeResolvedConflict: async (batch, resolutions) => {
+    set({ pendingConflict: null });
+    if (batch.kind === "paste") {
+      const res = await clipboardPaste(batch.targetDir, resolutions);
+      if (res.isCut) {
+        set({ cutPaths: new Set() });
+      }
+      await get().refreshFolders();
+      await get().refreshQuery();
+      return res.pastedPaths.length;
+    }
+    const moved = await fileMoveOrCopy(
+      batch.sourcePaths,
+      batch.targetDir,
+      batch.isMove,
+      resolutions,
+    );
+    if (batch.isMove) {
+      set({ cutPaths: new Set() });
+    }
+    await get().refreshFolders();
+    await get().refreshQuery();
+    return moved.length;
+  },
+  setNativeDropTargetPath: (nativeDropTargetPath) => set({ nativeDropTargetPath }),
+  setNativeDropTargetTabId: (nativeDropTargetTabId) =>
+    set({ nativeDropTargetTabId }),
+  setNativePinDropOver: (nativePinDropOver) => set({ nativePinDropOver }),
+  setFolderDrag: (folderDrag) => set({ folderDrag }),
+  setScanProgress: (scanProgress) => set({ scanProgress }),
+
+  copyPaths: async (paths) => {
+    if (paths.length === 0) return;
+    await clipboardCopy(paths);
+    set({ cutPaths: new Set() });
+  },
+
+  cutSelectedPaths: async (paths) => {
+    if (paths.length === 0) return;
+    await clipboardCut(paths);
+    set({ cutPaths: new Set(paths) });
+  },
+
+  pasteInto: async (targetDir) => {
+    const hasFiles = await clipboardHasFiles();
+    if (!hasFiles) return;
+
+    const app = useAppStore.getState();
+    const resolvedTarget =
+      targetDir ?? (app.activeNav === "folder" ? app.activeFolderPath : null);
+
+    if (!resolvedTarget) {
+      set({ folderPicker: { mode: "paste" } });
+      return;
+    }
+
+    const conflicts = await clipboardCheckPasteConflicts(resolvedTarget);
+    if (conflicts.length > 0) {
+      set({
+        pendingConflict: {
+          kind: "paste",
+          sourcePaths: [],
+          targetDir: resolvedTarget,
+          isMove: false,
+          conflicts,
+        },
+      });
+      return;
+    }
+
+    const res = await clipboardPaste(resolvedTarget);
+    if (res.isCut) {
+      set({ cutPaths: new Set() });
+    }
+    await get().refreshFolders();
+    await get().refreshQuery();
+  },
+
+  toggleFavoritePaths: async (paths, nextFav) => {
+    if (paths.length === 0) return;
+    const keySet = new Set(paths.map((p) => p.toLowerCase()));
+    set((s) => ({
+      items: s.items.map((it) =>
+        keySet.has(it.path.toLowerCase()) ? { ...it, isFavorite: nextFav } : it,
+      ),
+      subfolders: s.subfolders.map((sf) =>
+        keySet.has(sf.path.toLowerCase()) ? { ...sf, isFavorite: nextFav } : sf,
+      ),
+      archives: s.archives.map((arc) =>
+        keySet.has(arc.path.toLowerCase())
+          ? { ...arc, isFavorite: nextFav }
+          : arc,
+      ),
+    }));
+    await toggleFavorite(paths, nextFav);
+    if (!get().looseFileMode) {
+      await get().refreshQuery();
+    }
+  },
+
+  renamePath: async (oldPath, newName) => {
+    const newPath = await fileRename(oldPath, newName);
+    const oldKey = oldPath.toLowerCase();
+    if (get().looseFileMode) {
+      const newKey = newPath.toLowerCase();
+      const renamedName = newPath.split(/[\\/]/).pop() || newName;
+      set((s) => ({
+        items: s.items.map((it) =>
+          it.path.toLowerCase() === oldKey
+            ? {
+                ...it,
+                id: `loose:${newKey}`,
+                path: newPath,
+                name: renamedName,
+              }
+            : it,
+        ),
+      }));
+      return;
+    }
+
+    const prevState = get();
+    const wasLightboxTarget =
+      prevState.lightboxIndex !== null &&
+      prevState.items[prevState.lightboxIndex]?.path.toLowerCase() === oldKey;
+    const wasQuickLookTarget =
+      prevState.quickLookIndex !== null &&
+      prevState.items[prevState.quickLookIndex]?.path.toLowerCase() === oldKey;
+    let wasSelected = false;
+    for (const p of prevState.selectedPaths) {
+      if (p.toLowerCase() === oldKey) {
+        wasSelected = true;
+        break;
+      }
+    }
+    const wasAnchor = prevState.anchorPath?.toLowerCase() === oldKey;
+    const wasFocus = prevState.focusPath?.toLowerCase() === oldKey;
+
+    useAppStore.getState().updatePathAfterRename(oldPath, newPath);
+    await get().refreshFolders();
+    await get().refreshQuery();
+
+    const newKey = newPath.toLowerCase();
+    const after = get();
+    const newItemIdx = after.items.findIndex(
+      (it) => it.path.toLowerCase() === newKey,
+    );
+    const resolvedPath =
+      after.items[newItemIdx]?.path ??
+      after.subfolders.find((sf) => sf.path.toLowerCase() === newKey)?.path ??
+      after.archives.find((a) => a.path.toLowerCase() === newKey)?.path ??
+      null;
+
+    const patch: Partial<GalleryState> = {};
+    if (wasLightboxTarget && newItemIdx >= 0) {
+      patch.lightboxIndex = newItemIdx;
+    }
+    if (wasQuickLookTarget && newItemIdx >= 0) {
+      patch.quickLookIndex = newItemIdx;
+    }
+    if (wasSelected && resolvedPath) {
+      const nextSel = new Set(after.selectedPaths);
+      nextSel.add(resolvedPath);
+      patch.selectedPaths = nextSel;
+      if (wasAnchor) {
+        patch.anchorPath = resolvedPath;
+        patch.anchorIndex = newItemIdx >= 0 ? newItemIdx : null;
+      }
+      if (wasFocus) {
+        patch.focusPath = resolvedPath;
+      }
+    }
+    if (Object.keys(patch).length > 0) {
+      set(patch);
+    }
+  },
+
+  createFolderIn: async (parentDir, name) => {
+    await fileCreateFolder(parentDir, name);
+    await get().refreshFolders();
+    await get().refreshQuery();
+  },
+
+  deletePaths: async (paths, permanent) => {
+    if (paths.length === 0) return;
+    await fileDelete(paths, permanent);
+    if (get().looseFileMode) {
+      const deletedKeys = new Set(paths.map((p) => p.toLowerCase()));
+      const remaining = get().items.filter(
+        (it) => !deletedKeys.has(it.path.toLowerCase()),
+      );
+      const curIdx = get().lightboxIndex;
+      const nextIdx =
+        remaining.length === 0
+          ? null
+          : curIdx === null
+            ? null
+            : Math.min(curIdx, remaining.length - 1);
+      set({
+        items: remaining,
+        lightboxIndex: nextIdx,
+        looseFileMode: nextIdx !== null,
+      });
+      if (nextIdx === null) {
+        if (isTauriEnv()) {
+          void getCurrentWindow().close();
+        } else {
+          await get().refreshQuery();
+        }
+      }
+      return;
+    }
+    await get().refreshFolders();
+    await get().refreshQuery();
+  },
+
+  extractArchivePaths: async (paths, intoSubfolder) => {
+    if (paths.length === 0) return;
+    await fileExtractArchives(paths, intoSubfolder);
+    await get().refreshFolders();
+    await get().refreshQuery();
+  },
+
+  moveOrCopyPaths: async (sourcePaths, targetDir, isMove) => {
+    if (sourcePaths.length === 0) return false;
+    const conflicts = await fileCheckConflicts(sourcePaths, targetDir, isMove);
+    if (conflicts.length > 0) {
+      set({
+        pendingConflict: {
+          kind: "move_or_copy",
+          sourcePaths,
+          targetDir,
+          isMove,
+          conflicts,
+        },
+      });
+      return false;
+    }
+    await fileMoveOrCopy(sourcePaths, targetDir, isMove);
+    if (isMove) {
+      set({ cutPaths: new Set() });
+    }
+    await get().refreshFolders();
+    await get().refreshQuery();
+    return true;
+  },
+}));

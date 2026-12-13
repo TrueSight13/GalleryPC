@@ -1,0 +1,685 @@
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use tauri::{AppHandle, Emitter, State};
+
+use crate::db::{
+    self, is_subpath_or_equal, MediaQuery, MediaQueryResult, SubfolderNode, WatchedFolder,
+};
+use crate::file_ops;
+use crate::scanner::{self, ScanSummary};
+use crate::thumbnails::ClearCacheResult;
+use crate::win32;
+use crate::AppState;
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppInfo {
+    pub app_version: String,
+    pub db_path: String,
+    pub thumb_cache_dir: String,
+    pub os: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasteResult {
+    pub pasted_paths: Vec<String>,
+    pub is_cut: bool,
+}
+
+fn rescan_affected_roots_by_path(
+    db_path: &Path,
+    app: &AppHandle,
+    paths: &[String],
+) -> Result<(), String> {
+    let folders = {
+        let conn = db::open_connection(db_path).map_err(|e| e.to_string())?;
+        db::list_watched_folders(&conn).map_err(|e| e.to_string())?
+    };
+
+    let mut affected = HashSet::new();
+    for p in paths {
+        for f in &folders {
+            if is_subpath_or_equal(p, &f.path) {
+                affected.insert(f.id.clone());
+            }
+        }
+    }
+
+    let mut did_index = false;
+    for f in folders {
+        if affected.contains(&f.id) {
+            scanner::fast_index_folder(db_path, &f.id, Path::new(&f.path))?;
+            did_index = true;
+        }
+    }
+    if did_index {
+        scanner::trigger_background_enrichment(db_path.to_path_buf(), Some(app.clone()));
+    }
+    Ok(())
+}
+
+fn rescan_affected_roots(
+    state: &AppState,
+    app: &AppHandle,
+    paths: &[String],
+) -> Result<(), String> {
+    rescan_affected_roots_by_path(&state.db_path, app, paths)
+}
+
+#[tauri::command]
+pub fn get_app_info(state: State<'_, AppState>) -> Result<AppInfo, String> {
+    Ok(AppInfo {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        db_path: state.db_path.to_string_lossy().into_owned(),
+        thumb_cache_dir: state.thumb_cache_dir.to_string_lossy().into_owned(),
+        os: std::env::consts::OS.to_string(),
+    })
+}
+
+#[tauri::command]
+pub fn clear_thumbnail_cache(state: State<'_, AppState>) -> Result<ClearCacheResult, String> {
+    state.thumbnail_service.clear_cache()
+}
+
+#[tauri::command]
+pub async fn list_watched_folders(
+    state: State<'_, AppState>,
+) -> Result<Vec<WatchedFolder>, String> {
+    let db_path = state.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::open_connection(&db_path).map_err(|e| e.to_string())?;
+        db::list_watched_folders(&conn).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn add_watched_folders(
+    paths: Vec<String>,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<Vec<WatchedFolder>, String> {
+    let db_path = state.db_path.clone();
+    let mut added = Vec::new();
+    {
+        let conn = db::open_connection(&db_path).map_err(|e| e.to_string())?;
+        for raw in paths {
+            let folder = db::add_watched_folder(&conn, &raw).map_err(|e| e.to_string())?;
+            added.push(folder);
+        }
+    }
+
+    let db_clone = db_path.clone();
+    let to_scan = added.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        for f in to_scan {
+            scanner::fast_index_folder(&db_clone, &f.id, Path::new(&f.path))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let all_folders = {
+        let conn = db::open_connection(&db_path).map_err(|e| e.to_string())?;
+        db::list_watched_folders(&conn).map_err(|e| e.to_string())?
+    };
+    state.watcher.sync_watched_paths(&all_folders);
+    let _ = app.emit("library-updated", ());
+    scanner::trigger_background_enrichment(db_path, Some(app));
+    Ok(all_folders)
+}
+
+#[tauri::command]
+pub fn remove_watched_folder(
+    id: String,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<Vec<WatchedFolder>, String> {
+    let conn = db::open_connection(&state.db_path).map_err(|e| e.to_string())?;
+    db::remove_watched_folder(&conn, &id).map_err(|e| e.to_string())?;
+    let all_folders = db::list_watched_folders(&conn).map_err(|e| e.to_string())?;
+    state.watcher.sync_watched_paths(&all_folders);
+    let _ = app.emit("library-updated", ());
+    Ok(all_folders)
+}
+
+#[tauri::command]
+pub async fn reorder_watched_folders(
+    ordered_paths: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<WatchedFolder>, String> {
+    let db_path = state.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut conn = db::open_connection(&db_path).map_err(|e| e.to_string())?;
+        db::reorder_watched_folders(&mut conn, &ordered_paths).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn rescan_folders(
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<Vec<ScanSummary>, String> {
+    let db_path = state.db_path.clone();
+    let db_clone = db_path.clone();
+    let summaries =
+        tauri::async_runtime::spawn_blocking(move || scanner::fast_index_all_folders(&db_clone))
+            .await
+            .map_err(|e| e.to_string())??;
+    let _ = app.emit("library-updated", ());
+    scanner::trigger_background_enrichment(db_path, Some(app));
+    Ok(summaries)
+}
+
+#[tauri::command]
+pub async fn list_folder_children(
+    folder_path: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<SubfolderNode>, String> {
+    let db_path = state.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::open_connection(&db_path).map_err(|e| e.to_string())?;
+        db::list_folder_children(&conn, &folder_path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn query_media(
+    query: MediaQuery,
+    state: State<'_, AppState>,
+) -> Result<MediaQueryResult, String> {
+    let db_path = state.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::open_connection(&db_path).map_err(|e| e.to_string())?;
+        db::query_media(&conn, &query).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn toggle_favorite(
+    paths: Vec<String>,
+    is_favorite: bool,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<(), String> {
+    let db_path = state.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut conn = db::open_connection(&db_path).map_err(|e| e.to_string())?;
+        db::set_favorites(&mut conn, &paths, is_favorite).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = app.emit("library-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn clipboard_copy(paths: Vec<String>) -> Result<(), String> {
+    win32::clipboard_set_files(&paths, false)
+}
+
+#[tauri::command]
+pub fn clipboard_cut(paths: Vec<String>) -> Result<(), String> {
+    win32::clipboard_set_files(&paths, true)
+}
+
+#[tauri::command]
+pub fn clipboard_has_files() -> bool {
+    win32::clipboard_has_files()
+}
+
+#[tauri::command]
+pub async fn clipboard_check_paste_conflicts(
+    target_dir: String,
+) -> Result<Vec<file_ops::ConflictEntry>, String> {
+    let (src_paths, is_cut) = win32::clipboard_get_files()?;
+    if src_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        file_ops::detect_conflicts(&src_paths, Path::new(&target_dir), is_cut)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn clipboard_paste(
+    target_dir: String,
+    resolutions: Option<HashMap<String, String>>,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<PasteResult, String> {
+    let db_path = state.db_path.clone();
+    let app_clone = app.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || -> Result<PasteResult, String> {
+        let (src_paths, is_cut) = win32::clipboard_get_files()?;
+        if src_paths.is_empty() {
+            return Err("Clipboard does not contain files".to_string());
+        }
+
+        let pasted_paths = file_ops::copy_or_move_items_with_resolutions(
+            &src_paths,
+            Path::new(&target_dir),
+            is_cut,
+            resolutions.as_ref(),
+        )?;
+        if is_cut && !pasted_paths.is_empty() {
+            // Clear Cut effect by replacing clipboard with Copy of pasted files
+            let _ = win32::clipboard_set_files(&pasted_paths, false);
+        }
+
+        let mut affected = src_paths;
+        affected.push(target_dir);
+        rescan_affected_roots_by_path(&db_path, &app_clone, &affected)?;
+
+        Ok(PasteResult {
+            pasted_paths,
+            is_cut,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let _ = app.emit("library-updated", ());
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn file_create_folder(
+    parent_dir: String,
+    name: String,
+    app: AppHandle,
+) -> Result<String, String> {
+    let created = tauri::async_runtime::spawn_blocking(move || {
+        file_ops::create_subfolder(Path::new(&parent_dir), &name)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = app.emit("library-updated", ());
+    Ok(created)
+}
+
+#[tauri::command]
+pub async fn file_rename(
+    old_path: String,
+    new_name: String,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<String, String> {
+    let db_path = state.db_path.clone();
+    let old_for_work = old_path.clone();
+    let new_path = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let new_path = file_ops::rename_item(Path::new(&old_for_work), &new_name)?;
+        let mut conn = db::open_connection(&db_path).map_err(|e| e.to_string())?;
+        db::update_path_after_rename(&mut conn, &old_for_work, &new_path)
+            .map_err(|e| e.to_string())?;
+        Ok(new_path)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let db_path = state.db_path.clone();
+    let app_clone = app.clone();
+    let affected = vec![old_path, new_path.clone()];
+    tauri::async_runtime::spawn_blocking(move || {
+        rescan_affected_roots_by_path(&db_path, &app_clone, &affected)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let _ = app.emit("library-updated", ());
+    Ok(new_path)
+}
+
+#[tauri::command]
+pub async fn file_delete(
+    paths: Vec<String>,
+    permanent: bool,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<usize, String> {
+    let db_path = state.db_path.clone();
+    let app_clone = app.clone();
+    let deleted = tauri::async_runtime::spawn_blocking(move || -> Result<usize, String> {
+        let deleted = file_ops::delete_items(&paths, permanent)?;
+        rescan_affected_roots_by_path(&db_path, &app_clone, &paths)?;
+        Ok(deleted)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = app.emit("library-updated", ());
+    Ok(deleted)
+}
+
+#[tauri::command]
+pub async fn file_check_conflicts(
+    source_paths: Vec<String>,
+    target_dir: String,
+    is_move: bool,
+) -> Result<Vec<file_ops::ConflictEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        file_ops::detect_conflicts(&source_paths, Path::new(&target_dir), is_move)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn file_move_or_copy(
+    source_paths: Vec<String>,
+    target_dir: String,
+    is_move: bool,
+    resolutions: Option<HashMap<String, String>>,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<Vec<String>, String> {
+    let db_path = state.db_path.clone();
+    let app_clone = app.clone();
+    let moved = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<String>, String> {
+        let moved = file_ops::copy_or_move_items_with_resolutions(
+            &source_paths,
+            Path::new(&target_dir),
+            is_move,
+            resolutions.as_ref(),
+        )?;
+        let mut affected = source_paths;
+        affected.push(target_dir);
+        rescan_affected_roots_by_path(&db_path, &app_clone, &affected)?;
+        Ok(moved)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = app.emit("library-updated", ());
+    Ok(moved)
+}
+
+#[tauri::command]
+pub fn win_reveal_in_explorer(path: String) -> Result<(), String> {
+    win32::reveal_in_explorer(&path)
+}
+
+#[tauri::command]
+pub fn win_open_properties(path: String) -> Result<(), String> {
+    win32::open_file_properties(&path)
+}
+
+#[tauri::command]
+pub fn win_open_default_app(path: String) -> Result<(), String> {
+    win32::open_with_default_app(&path)
+}
+
+#[tauri::command]
+pub fn win_set_wallpaper(path: String) -> Result<(), String> {
+    win32::set_desktop_wallpaper(&path)
+}
+
+#[tauri::command]
+pub fn win_print_file(path: String) -> Result<(), String> {
+    win32::print_file(&path)
+}
+
+#[tauri::command]
+pub async fn win_start_file_drag(
+    paths: Vec<String>,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<String, String> {
+    if paths.is_empty() {
+        return Ok("none".to_string());
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    let drag_paths = paths.clone();
+    app.run_on_main_thread(move || {
+        let res = win32::start_file_drag(&drag_paths);
+        let _ = tx.send(res);
+    })
+    .map_err(|e| format!("Failed to schedule native drag on UI thread: {e}"))?;
+
+    let effect = tauri::async_runtime::spawn_blocking(move || {
+        rx.recv()
+            .unwrap_or_else(|_| Ok("none".to_string()))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if effect == "move" {
+        let _ = rescan_affected_roots(&state, &app, &paths);
+        let _ = app.emit("library-updated", ());
+    }
+
+    Ok(effect)
+}
+
+#[tauri::command]
+pub fn take_launch_file(state: State<'_, AppState>) -> Option<String> {
+    state.launch_target.lock().ok().and_then(|mut guard| {
+        if guard.as_ref().is_some_and(|t| t.kind == "file") {
+            guard.take().map(|t| t.path)
+        } else {
+            None
+        }
+    })
+}
+
+#[tauri::command]
+pub fn take_launch_target(state: State<'_, AppState>) -> Option<crate::LaunchTarget> {
+    state
+        .launch_target
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+}
+
+#[tauri::command]
+pub async fn query_temp_folder(query: MediaQuery) -> Result<MediaQueryResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        db::query_temp_folder(&query).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn get_viewer_files(state: State<'_, AppState>) -> Vec<String> {
+    state
+        .viewer_batch
+        .lock()
+        .map(|g| g.current_paths.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub async fn list_sibling_media(
+    file_path: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<db::MediaItem>, String> {
+    let db_path = state.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        scanner::list_sibling_media_items(&db_path, Path::new(&file_path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn list_specific_media(
+    file_paths: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<db::MediaItem>, String> {
+    let db_path = state.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        scanner::list_specific_media_items(&db_path, &file_paths)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn exit_app(app: AppHandle) {
+    app.exit(0);
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DefaultAppStatus {
+    pub registered: bool,
+    pub is_dev_build: bool,
+    pub exe_path: String,
+}
+
+#[tauri::command]
+pub fn win_get_default_app_status() -> DefaultAppStatus {
+    let exe_path = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    DefaultAppStatus {
+        registered: win32::is_default_app_registered(),
+        is_dev_build: cfg!(debug_assertions),
+        exe_path,
+    }
+}
+
+#[tauri::command]
+pub fn win_register_default_app() -> Result<(), String> {
+    win32::register_default_app_and_open_settings()
+}
+
+#[tauri::command]
+pub fn filter_existing_dirs(paths: Vec<String>) -> Vec<String> {
+    paths
+        .into_iter()
+        .filter_map(|raw| {
+            let p = Path::new(&raw);
+            if p.is_dir() {
+                let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                Some(db::normalize_path(&canonical))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub async fn file_save_bytes_to_folder(
+    target_dir: String,
+    file_name: String,
+    bytes: Vec<u8>,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<String, String> {
+    let db_path = state.db_path.clone();
+    let app_clone = app.clone();
+    let saved = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let dest = file_ops::save_bytes_to_folder(Path::new(&target_dir), &file_name, &bytes)?;
+        rescan_affected_roots_by_path(&db_path, &app_clone, &[dest.clone(), target_dir])?;
+        Ok(dest)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = app.emit("library-updated", ());
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn file_download_url_to_folder(
+    target_dir: String,
+    url: String,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<String, String> {
+    let db_path = state.db_path.clone();
+    let app_clone = app.clone();
+    let saved = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let dest = file_ops::download_url_to_folder(Path::new(&target_dir), &url)?;
+        rescan_affected_roots_by_path(&db_path, &app_clone, &[dest.clone(), target_dir])?;
+        Ok(dest)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = app.emit("library-updated", ());
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn file_extract_archives(
+    paths: Vec<String>,
+    into_subfolder: bool,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<Vec<String>, String> {
+    let db_path = state.db_path.clone();
+    let app_clone = app.clone();
+    let dests = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<String>, String> {
+        let dests = file_ops::extract_archives(&paths, into_subfolder)?;
+        let mut affected = paths;
+        affected.extend(dests.iter().cloned());
+        rescan_affected_roots_by_path(&db_path, &app_clone, &affected)?;
+        Ok(dests)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let _ = app.emit("library-updated", ());
+    Ok(dests)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoTrimProgress {
+    pub percent: f64,
+}
+
+#[tauri::command]
+pub async fn video_trim(
+    source_path: String,
+    start_ms: u64,
+    end_ms: u64,
+    mode: file_ops::video_trim::TrimSaveMode,
+    custom_output_path: Option<String>,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<String, String> {
+    let db_path = state.db_path.clone();
+    let app_for_progress = app.clone();
+    let app_for_scan = app.clone();
+    let src_clone = source_path.clone();
+
+    let saved = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let custom_buf = custom_output_path.map(std::path::PathBuf::from);
+        let output = file_ops::video_trim::trim_video(
+            Path::new(&src_clone),
+            start_ms,
+            end_ms,
+            mode,
+            custom_buf.as_deref(),
+            move |percent| {
+                let _ = app_for_progress.emit(
+                    "video-trim-progress",
+                    VideoTrimProgress {
+                        percent: percent.clamp(0.0, 100.0),
+                    },
+                );
+            },
+        )?;
+        let saved_norm = db::normalize_path(&output);
+        rescan_affected_roots_by_path(&db_path, &app_for_scan, &[saved_norm.clone(), src_clone])?;
+        Ok(saved_norm)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let _ = app.emit("library-updated", ());
+    Ok(saved)
+}

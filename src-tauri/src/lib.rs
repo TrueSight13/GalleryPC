@@ -1,0 +1,471 @@
+use percent_encoding::percent_decode_str;
+use serde::Serialize;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+
+pub mod commands;
+pub mod db;
+pub mod file_ops;
+pub mod scanner;
+pub mod thumbnails;
+pub mod watcher;
+pub mod win32;
+
+use thumbnails::ThumbnailService;
+use watcher::FolderWatcher;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchTarget {
+    pub kind: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ViewerBatchState {
+    pub pending_paths: Vec<String>,
+    pub batch_open: bool,
+    pub generation: u64,
+    pub current_paths: Vec<String>,
+}
+
+/// Shared application state managed by Tauri.
+pub struct AppState {
+    pub db_path: PathBuf,
+    pub thumb_cache_dir: PathBuf,
+    pub thumbnail_service: Arc<ThumbnailService>,
+    pub watcher: FolderWatcher,
+    pub launch_target: Mutex<Option<LaunchTarget>>,
+    pub viewer_batch: Mutex<ViewerBatchState>,
+    pub bg_scan_started: AtomicBool,
+}
+
+const VIEWER_BATCH_WINDOW_MS: u64 = 250;
+
+pub fn parse_launch_args(args: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut folders = Vec::new();
+    let mut seen_files = HashSet::new();
+    let mut seen_folders = HashSet::new();
+
+    for arg in args.iter().skip(1) {
+        let mut trimmed = arg.trim().trim_matches('"').to_string();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            continue;
+        }
+        if trimmed.len() == 2 && trimmed.ends_with(':') {
+            trimmed.push('\\');
+        }
+        let p = PathBuf::from(&trimmed);
+        if p.is_dir() {
+            let canonical = std::fs::canonicalize(&p).unwrap_or(p);
+            let norm = db::normalize_path(&canonical);
+            let key = db::normalize_path_key(&norm);
+            if seen_folders.insert(key) {
+                folders.push(norm);
+            }
+        } else if scanner::is_supported_media_file(&p) {
+            let canonical = std::fs::canonicalize(&p).unwrap_or(p);
+            let norm = db::normalize_path(&canonical);
+            let key = db::normalize_path_key(&norm);
+            if seen_files.insert(key) {
+                files.push(norm);
+            }
+        }
+    }
+
+    (files, folders)
+}
+
+fn focus_window(win: &tauri::WebviewWindow) {
+    let _ = win.unminimize();
+    let _ = win.show();
+    let _ = win.set_focus();
+}
+
+pub fn ensure_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        focus_window(&win);
+        return;
+    }
+
+    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("GalleryPC")
+        .inner_size(1360.0, 860.0)
+        .min_inner_size(960.0, 600.0)
+        .center()
+        .disable_drag_drop_handler();
+
+    if let Ok(main_win) = builder.build() {
+        focus_window(&main_win);
+
+        // Install unified Win32 OLE IDropTarget supporting both File Explorer (CF_HDROP)
+        // and Web Browser image drops (HTML Format / UniformResourceLocatorW / URLs).
+        #[cfg(windows)]
+        if let Ok(hwnd) = main_win.hwnd() {
+            let hwnd_raw = hwnd.0 as isize;
+            let app_h1 = app.clone();
+            let _ = main_win.run_on_main_thread(move || {
+                win32::drop_target::install_unified_drop_target(app_h1, hwnd_raw);
+            });
+            // Re-scan child HWNDs once WebView2 finishes spawning Chrome_RenderWidgetHostHWND
+            let app_h2 = app.clone();
+            let win_clone = main_win.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                let app_h3 = app_h2.clone();
+                let _ = win_clone.run_on_main_thread(move || {
+                    win32::drop_target::install_unified_drop_target(app_h3, hwnd_raw);
+                });
+            });
+        }
+
+        // Start background 2-phase incremental scan once when main library window is opened
+        let state = app.state::<AppState>();
+        if !state.bg_scan_started.swap(true, Ordering::SeqCst) {
+            let db_path = state.db_path.clone();
+            let handle = app.clone();
+            std::thread::spawn(move || {
+                if scanner::fast_index_all_folders(&db_path).is_ok() {
+                    let _ = handle.emit_to("main", "library-updated", ());
+                    scanner::trigger_background_enrichment(db_path, Some(handle));
+                }
+            });
+        }
+    }
+}
+
+pub fn ensure_viewer_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("viewer") {
+        focus_window(&win);
+        return;
+    }
+
+    let builder = WebviewWindowBuilder::new(
+        app,
+        "viewer",
+        WebviewUrl::App("index.html?window=viewer".into()),
+    )
+    .title("GalleryPC")
+    .inner_size(1200.0, 800.0)
+    .min_inner_size(720.0, 500.0)
+    .center()
+    .disable_drag_drop_handler();
+
+    if let Ok(viewer_win) = builder.build() {
+        focus_window(&viewer_win);
+    }
+}
+
+pub fn enqueue_viewer_files(app: &AppHandle, incoming: Vec<String>) {
+    if incoming.is_empty() {
+        return;
+    }
+
+    ensure_viewer_window(app);
+
+    let (immediate_emit, my_gen) = {
+        let state = app.state::<AppState>();
+        let mut batch = match state.viewer_batch.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        let is_new_batch = !batch.batch_open;
+        if is_new_batch {
+            batch.pending_paths = incoming.clone();
+            batch.batch_open = true;
+            batch.current_paths = incoming;
+        } else {
+            let mut existing_keys: HashSet<String> = batch
+                .pending_paths
+                .iter()
+                .map(|p| db::normalize_path_key(p))
+                .collect();
+            for p in incoming {
+                let key = db::normalize_path_key(&p);
+                if existing_keys.insert(key) {
+                    batch.pending_paths.push(p);
+                }
+            }
+            batch.current_paths = batch.pending_paths.clone();
+        }
+
+        batch.generation = batch.generation.wrapping_add(1);
+        let gen = batch.generation;
+        let emit_now = if is_new_batch {
+            Some(batch.current_paths.clone())
+        } else {
+            None
+        };
+        (emit_now, gen)
+    };
+
+    if let Some(paths) = immediate_emit {
+        let _ = app.emit_to("viewer", "viewer-open-files", paths);
+    }
+
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(VIEWER_BATCH_WINDOW_MS));
+        let settled_to_emit = {
+            let state = app_handle.state::<AppState>();
+            let mut batch = match state.viewer_batch.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            if batch.generation != my_gen {
+                return;
+            }
+            batch.batch_open = false;
+            let settled = batch.pending_paths.clone();
+            batch.current_paths = settled.clone();
+            if settled.len() >= 2 {
+                Some(settled)
+            } else {
+                None
+            }
+        };
+
+        if let Some(paths) = settled_to_emit {
+            let _ = app_handle.emit_to("viewer", "viewer-open-files", paths);
+        }
+    });
+}
+
+fn build_thumb_response(status: u16, content_type: &str, body: Vec<u8>) -> tauri::http::Response<Vec<u8>> {
+    let mut builder = tauri::http::Response::builder()
+        .status(status)
+        .header("Content-Type", content_type)
+        .header("Access-Control-Allow-Origin", "*");
+    if status == 200 {
+        builder = builder.header("Cache-Control", "public, max-age=31536000, immutable");
+    } else {
+        builder = builder.header("Cache-Control", "no-store");
+    }
+    builder
+        .body(body)
+        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+}
+
+fn parse_thumb_hints(query: Option<&str>) -> (Option<u64>, Option<u64>) {
+    let mut size: Option<u64> = None;
+    let mut mtime: Option<u64> = None;
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                match k {
+                    "s" => size = v.parse::<u64>().ok(),
+                    "m" => mtime = v.parse::<u64>().ok(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    (size, mtime)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            let (files, folders) = parse_launch_args(&argv);
+            if !files.is_empty() {
+                enqueue_viewer_files(app, files);
+            } else if let Some(folder_path) = folders.into_iter().next() {
+                let main_existed = app.get_webview_window("main").is_some();
+                if !main_existed {
+                    if let Ok(mut guard) = app.state::<AppState>().launch_target.lock() {
+                        *guard = Some(LaunchTarget {
+                            kind: "folder".to_string(),
+                            path: folder_path.clone(),
+                        });
+                    }
+                }
+                ensure_main_window(app);
+                if main_existed {
+                    let _ = app.emit_to("main", "open-temp-folder", folder_path);
+                }
+            } else {
+                ensure_main_window(app);
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_opener::init())
+        .register_asynchronous_uri_scheme_protocol("thumb", |ctx, request, responder| {
+            let raw_path = request.uri().path();
+            let trimmed = raw_path.trim_start_matches('/');
+            let decoded = percent_decode_str(trimmed).decode_utf8_lossy().into_owned();
+            let file_path = PathBuf::from(decoded);
+            let (hint_size, hint_mtime) = parse_thumb_hints(request.uri().query());
+
+            let state = ctx.app_handle().state::<AppState>();
+            if let Some(cached) =
+                state
+                    .thumbnail_service
+                    .try_read_fast(&file_path, hint_size, hint_mtime)
+            {
+                responder.respond(build_thumb_response(200, "image/jpeg", cached));
+                return;
+            }
+
+            state
+                .thumbnail_service
+                .request_async(file_path, hint_size, hint_mtime, move |res| match res {
+                    Ok(bytes) => {
+                        responder.respond(build_thumb_response(200, "image/jpeg", bytes));
+                    }
+                    Err(err) => {
+                        responder.respond(build_thumb_response(
+                            503,
+                            "text/plain",
+                            err.into_bytes(),
+                        ));
+                    }
+                });
+        })
+        .setup(|app| {
+            let data_dir = app
+                .path()
+                .app_local_data_dir()
+                .map_err(|e| format!("Failed to resolve app_local_data_dir: {e}"))?;
+
+            std::fs::create_dir_all(&data_dir)?;
+
+            let thumb_cache_dir = data_dir.join("thumb_cache");
+            std::fs::create_dir_all(&thumb_cache_dir)?;
+
+            let db_path = data_dir.join("gallery_pc.db");
+            db::init_db(&db_path)?;
+
+            let thumbnail_service = Arc::new(ThumbnailService::new(thumb_cache_dir.clone()));
+            let watcher = FolderWatcher::start(db_path.clone(), app.handle().clone());
+
+            let initial_folders = {
+                let conn = db::open_connection(&db_path)?;
+                db::list_watched_folders(&conn)?
+            };
+            watcher.sync_watched_paths(&initial_folders);
+
+            let raw_args: Vec<String> = std::env::args().collect();
+            let (launch_files, launch_folders) = parse_launch_args(&raw_args);
+            let launch_target = if launch_files.is_empty() {
+                launch_folders.into_iter().next().map(|path| LaunchTarget {
+                    kind: "folder".to_string(),
+                    path,
+                })
+            } else {
+                None
+            };
+
+            app.manage(AppState {
+                db_path: db_path.clone(),
+                thumb_cache_dir,
+                thumbnail_service,
+                watcher,
+                launch_target: Mutex::new(launch_target),
+                viewer_batch: Mutex::new(ViewerBatchState::default()),
+                bg_scan_started: AtomicBool::new(false),
+            });
+
+            if !launch_files.is_empty() {
+                enqueue_viewer_files(app.handle(), launch_files);
+            } else {
+                ensure_main_window(app.handle());
+            }
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_app_info,
+            commands::clear_thumbnail_cache,
+            commands::list_watched_folders,
+            commands::add_watched_folders,
+            commands::remove_watched_folder,
+            commands::reorder_watched_folders,
+            commands::rescan_folders,
+            commands::list_folder_children,
+            commands::query_media,
+            commands::query_temp_folder,
+            commands::toggle_favorite,
+            commands::clipboard_copy,
+            commands::clipboard_cut,
+            commands::clipboard_has_files,
+            commands::clipboard_check_paste_conflicts,
+            commands::clipboard_paste,
+            commands::file_create_folder,
+            commands::file_rename,
+            commands::file_delete,
+            commands::file_check_conflicts,
+            commands::file_move_or_copy,
+            commands::win_reveal_in_explorer,
+            commands::win_open_properties,
+            commands::win_open_default_app,
+            commands::win_set_wallpaper,
+            commands::win_print_file,
+            commands::win_start_file_drag,
+            commands::take_launch_file,
+            commands::take_launch_target,
+            commands::get_viewer_files,
+            commands::list_sibling_media,
+            commands::list_specific_media,
+            commands::exit_app,
+            commands::win_get_default_app_status,
+            commands::win_register_default_app,
+            commands::filter_existing_dirs,
+            commands::file_save_bytes_to_folder,
+            commands::file_download_url_to_folder,
+            commands::file_extract_archives,
+            commands::video_trim,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_launch_args_collects_multiple_files_and_deduplicates() {
+        let dir = std::env::temp_dir().join(format!(
+            "gallerypc_launch_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("img_10.jpg");
+        let f2 = dir.join("img_2.png");
+        let txt = dir.join("notes.txt");
+        std::fs::write(&f1, b"fakejpg").unwrap();
+        std::fs::write(&f2, b"fakepng").unwrap();
+        std::fs::write(&txt, b"text").unwrap();
+
+        let args = vec![
+            "gallery-pc.exe".to_string(),
+            "--some-flag".to_string(),
+            f1.to_string_lossy().into_owned(),
+            f2.to_string_lossy().into_owned(),
+            f1.to_string_lossy().to_uppercase(),
+            txt.to_string_lossy().into_owned(),
+            dir.to_string_lossy().into_owned(),
+        ];
+
+        let (files, folders) = parse_launch_args(&args);
+        assert_eq!(files.len(), 2);
+        assert_eq!(folders.len(), 1);
+
+        let db_path = dir.join("test.db");
+        db::init_db(&db_path).unwrap();
+        let items = scanner::list_specific_media_items(&db_path, &files).unwrap();
+        assert_eq!(items.len(), 2);
+        // Natural sort: img_2.png before img_10.jpg
+        assert_eq!(items[0].name, "img_2.png");
+        assert_eq!(items[1].name, "img_10.jpg");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

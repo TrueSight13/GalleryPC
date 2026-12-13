@@ -1,0 +1,29 @@
+# Dependencies & Build outputs
+node_modules/
+dist/
+.vite/
+
+# Rust / Tauri build artifacts
+src-tauri/target/
+
+# Microsoft Store MSIX build outputs
+packaging/msix/out/
+packaging/msix/stage/
+
+# Local SQLite & thumbnail cache files
+*.db
+*.db-wal
+*.db-shm
+thumb_cache/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local AI / Workspace Notes & Design Source
+AGENTS.md
+CONTEXT.md
+SPEC.md
+Logo/
