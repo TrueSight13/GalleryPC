@@ -27,7 +27,7 @@ $baseVer = $tauriConf.version
 $msixVer = "$baseVer.0"
 
 $manifestText = Get-Content $ManifestPath -Raw
-$updatedManifest = [regex]::Replace($manifestText, 'Version="[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"', "Version=`"$msixVer`"")
+$updatedManifest = [regex]::Replace($manifestText, '(?<=\s)Version="[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"', "Version=`"$msixVer`"")
 Set-Content -Path $ManifestPath -Value $updatedManifest -Encoding UTF8 -NoNewline
 
 Write-Host "[1/4] Synced Package.appxmanifest Version -> $msixVer"

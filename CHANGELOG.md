@@ -4,6 +4,9 @@ Mọi thay đổi đáng chú ý của **GalleryPC** được ghi nhận tại �
 
 ## [Unreleased]
 
+### Fixed
+- **Sửa lỗi ghi đè `MinVersion` trong đóng gói MSIX Microsoft Store** ([build-msix.ps1](packaging/msix/build-msix.ps1), [Package.appxmanifest](packaging/msix/Package.appxmanifest)): Khôi phục `MinVersion="10.0.19041.0"` và thêm biên khoảng trắng `(?<=\s)` vào regex đồng bộ `Version` để không đụng vào `MinVersion`.
+
 ## [1.6.0] - 2026-12-13
 
 ### Added
