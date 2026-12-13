@@ -130,7 +130,6 @@ export const en = {
     moveTo: "Move to folder...",
     newFolder: "New subfolder (Ctrl+Shift+N)",
     deleteRecycle: "Move to Recycle Bin (Delete)",
-    deletePermanent: "Delete permanently (Shift+Delete)",
     revealExplorer: "Open with File Explorer",
     openDefaultApp: "Open with default app",
     setAsWallpaper: "Set as Desktop wallpaper",

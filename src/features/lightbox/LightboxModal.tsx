@@ -3,11 +3,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ChevronLeft,
   ChevronRight,
-  Copy,
-  Edit3,
   ExternalLink,
   Film,
-  FolderSearch,
   HardDrive,
   Heart,
   Image as ImageIcon,
@@ -16,20 +13,14 @@ import {
   Maximize2,
   Minimize,
   MoreVertical,
-  Pause,
-  Play,
   Printer,
-  Repeat,
   RotateCw,
   Scissors,
   Trash2,
-  Volume1,
-  Volume2,
-  VolumeX,
 } from "lucide-react";
 import { ThumbImage } from "@/components/ThumbImage";
 import { useT } from "@/i18n";
-import { formatBytes, formatDateTime, formatDuration } from "@/lib/format";
+import { formatBytes } from "@/lib/format";
 import {
   getMediaUrl,
   getThumbUrl,
@@ -37,11 +28,12 @@ import {
   winOpenDefaultApp,
   winOpenProperties,
   winPrintFile,
-  winRevealInExplorer,
   winSetWallpaper,
 } from "@/lib/tauri";
 import { useAppStore } from "@/stores/appStore";
 import { useGalleryStore } from "@/stores/galleryStore";
+import { LightboxContextMenu, LightboxInfoDrawer } from "./LightboxOverlays";
+import { LightboxVideoControls } from "./LightboxVideoControls";
 import { VideoTrimModal } from "./VideoTrimModal";
 
 const SPEEDS = [0.5, 1, 1.5, 2] as const;
@@ -1220,123 +1212,25 @@ export function LightboxModal() {
                 />
               )}
 
-              {volumeHud !== null && (
-                <div className="pointer-events-none absolute bottom-20 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-full bg-black/75 px-3.5 py-1.5 text-xs font-semibold text-white shadow-lg backdrop-blur">
-                  {volumeHud === 0 ? (
-                    <VolumeX className="h-3.5 w-3.5 text-neutral-300" />
-                  ) : volumeHud <= 50 ? (
-                    <Volume1 className="h-3.5 w-3.5 text-[#4DA3FF]" />
-                  ) : (
-                    <Volume2 className="h-3.5 w-3.5 text-[#4DA3FF]" />
-                  )}
-                  <span className="font-mono tabular-nums">{volumeHud}%</span>
-                </div>
-              )}
-
-              {/* Clean Video Control Bar */}
-              <div
-                data-video-controls="true"
-                onMouseDown={() => setVideoFocused(true)}
-                className={`mt-3 flex w-full max-w-2xl items-center gap-3 rounded-full border bg-white/90 px-4 py-1.5 text-neutral-800 shadow-md backdrop-blur transition dark:bg-[#2D2D2D]/90 dark:text-neutral-100 ${
-                  videoFocused
-                    ? "border-[#0072DE]/60 ring-1 ring-[#0072DE]/40"
-                    : "border-black/[0.06] dark:border-white/10"
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={togglePlayPause}
-                  className="flex h-8 w-8 items-center justify-center rounded-full hover:bg-black/[0.06] dark:hover:bg-white/10"
-                >
-                  {playing ? (
-                    <Pause className="h-4 w-4" />
-                  ) : (
-                    <Play className="h-4 w-4 fill-current" />
-                  )}
-                </button>
-
-                <span className="w-11 text-right font-mono text-[11px] text-neutral-500 dark:text-neutral-400">
-                  {formatDuration(currentTime * 1000) || "00:00"}
-                </span>
-
-                <input
-                  type="range"
-                  min={0}
-                  max={duration || 1}
-                  step="any"
-                  value={currentTime}
-                  onPointerDown={beginScrub}
-                  onChange={(e) => scheduleScrubSeek(Number(e.target.value))}
-                  className="h-1.5 flex-1 cursor-pointer accent-[#0072DE]"
-                />
-
-                {videoFocused && (
-                  <span className="hidden shrink-0 rounded-full bg-[#0072DE]/12 px-2 py-0.5 font-mono text-[10px] text-[#0072DE] sm:inline dark:bg-blue-500/20 dark:text-blue-300">
-                    ←/→ ±0.1s
-                  </span>
-                )}
-
-                <span className="w-11 font-mono text-[11px] text-neutral-500 dark:text-neutral-400">
-                  {formatDuration(duration * 1000) || "00:00"}
-                </span>
-
-                <div
-                  className="flex shrink-0 items-center gap-1.5"
-                  onWheel={(e) => {
-                    e.stopPropagation();
-                    e.preventDefault();
-                    const base = muted ? 0 : videoVolume;
-                    applyVolume(base + (e.deltaY < 0 ? 0.05 : -0.05), true);
-                  }}
-                >
-                  <button
-                    type="button"
-                    title={muted ? t.lightbox.unmute : t.lightbox.mute}
-                    onClick={() => toggleMute(true)}
-                    className="flex h-8 w-8 items-center justify-center rounded-full hover:bg-black/[0.06] dark:hover:bg-white/10"
-                  >
-                    {muted ? (
-                      <VolumeX className="h-4 w-4 text-neutral-400" />
-                    ) : videoVolume <= 0.5 ? (
-                      <Volume1 className="h-4 w-4" />
-                    ) : (
-                      <Volume2 className="h-4 w-4" />
-                    )}
-                  </button>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.01}
-                    value={muted ? 0 : videoVolume}
-                    title={`${t.lightbox.volume}: ${Math.round((muted ? 0 : videoVolume) * 100)}%`}
-                    onChange={(e) => applyVolume(Number(e.target.value), false)}
-                    className="h-1.5 w-20 cursor-pointer accent-[#0072DE]"
-                  />
-                </div>
-
-                <button
-                  type="button"
-                  onClick={cycleSpeed}
-                  title={t.lightbox.speed}
-                  className="rounded-full bg-black/[0.05] px-2 py-0.5 font-mono text-xs hover:bg-black/[0.1] dark:bg-white/10 dark:hover:bg-white/20"
-                >
-                  {SPEEDS[speedIdx]}x
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setLoop((l) => !l)}
-                  title={t.lightbox.loop}
-                  className={`flex h-8 w-8 items-center justify-center rounded-full transition ${
-                    loop
-                      ? "bg-[#0072DE]/15 text-[#0072DE] dark:bg-blue-500/25 dark:text-blue-400"
-                      : "hover:bg-black/[0.06] dark:hover:bg-white/10"
-                  }`}
-                >
-                  <Repeat className="h-4 w-4" />
-                </button>
-              </div>
+              <LightboxVideoControls
+                playing={playing}
+                currentTime={currentTime}
+                duration={duration}
+                videoFocused={videoFocused}
+                muted={muted}
+                videoVolume={videoVolume}
+                volumeHud={volumeHud}
+                speed={SPEEDS[speedIdx]}
+                loop={loop}
+                onFocusVideo={() => setVideoFocused(true)}
+                onTogglePlayPause={togglePlayPause}
+                onBeginScrub={beginScrub}
+                onScrubSeek={scheduleScrubSeek}
+                onToggleMute={toggleMute}
+                onApplyVolume={applyVolume}
+                onCycleSpeed={cycleSpeed}
+                onToggleLoop={() => setLoop((l) => !l)}
+              />
             </div>
           ) : (
             <>
@@ -1397,75 +1291,7 @@ export function LightboxModal() {
         </div>
 
         {/* Info Side Drawer (I) */}
-        {showInfo && (
-          <aside className="z-30 mt-13 w-80 shrink-0 overflow-y-auto border-l border-neutral-200 bg-white p-5 text-xs dark:border-[#3D3D3D] dark:bg-[#272727]">
-            <h3 className="text-sm font-semibold text-neutral-900 dark:text-white">
-              {t.lightbox.meta.title}
-            </h3>
-            <dl className="mt-4 space-y-3">
-              <div>
-                <dt className="text-neutral-400">{t.lightbox.meta.fileName}</dt>
-                <dd className="mt-0.5 select-text break-all font-medium text-neutral-900 dark:text-neutral-100">
-                  {item.name}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-neutral-400">{t.lightbox.meta.path}</dt>
-                <dd className="mt-0.5 select-text break-all font-mono text-[11px] text-neutral-600 dark:text-neutral-300">
-                  {item.path}
-                </dd>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <dt className="text-neutral-400">{t.lightbox.meta.format}</dt>
-                  <dd className="mt-0.5 font-mono uppercase text-neutral-900 dark:text-neutral-100">
-                    .{item.ext}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-neutral-400">{t.lightbox.meta.size}</dt>
-                  <dd className="mt-0.5 text-neutral-900 dark:text-neutral-100">
-                    {formatBytes(item.size)}
-                  </dd>
-                </div>
-              </div>
-              {(item.width || item.height) && (
-                <div>
-                  <dt className="text-neutral-400">{t.lightbox.meta.resolution}</dt>
-                  <dd className="mt-0.5 text-neutral-900 dark:text-neutral-100">
-                    {item.width} × {item.height}
-                  </dd>
-                </div>
-              )}
-              {item.durationMs && (
-                <div>
-                  <dt className="text-neutral-400">{t.lightbox.meta.duration}</dt>
-                  <dd className="mt-0.5 text-neutral-900 dark:text-neutral-100">
-                    {formatDuration(item.durationMs)}
-                  </dd>
-                </div>
-              )}
-              <div>
-                <dt className="text-neutral-400">{t.lightbox.meta.dateTaken}</dt>
-                <dd className="mt-0.5 text-neutral-900 dark:text-neutral-100">
-                  {formatDateTime(item.takenAt, language)}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-neutral-400">{t.lightbox.meta.dateModified}</dt>
-                <dd className="mt-0.5 text-neutral-900 dark:text-neutral-100">
-                  {formatDateTime(item.modifiedAt, language)}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-neutral-400">{t.lightbox.meta.dateCreated}</dt>
-                <dd className="mt-0.5 text-neutral-900 dark:text-neutral-100">
-                  {formatDateTime(item.createdAt, language)}
-                </dd>
-              </div>
-            </dl>
-          </aside>
-        )}
+        {showInfo && <LightboxInfoDrawer item={item} language={language} />}
       </div>
 
       {/* Optional Bottom Filmstrip (hidden by default; toggle with F or ⋮ menu) */}
@@ -1499,143 +1325,28 @@ export function LightboxModal() {
 
       {/* Right-Click Context Menu inside Lightbox */}
       {ctxMenu && (
-        <div
-          ref={ctxMenuRef}
-          style={{
-            left: Math.max(8, Math.min(ctxMenu.x, window.innerWidth - menuWidth - 12)),
-            top: Math.max(8, Math.min(ctxMenu.y, window.innerHeight - menuHeight - 12)),
-            width: menuWidth,
+        <LightboxContextMenu
+          ctxMenu={ctxMenu}
+          ctxMenuRef={ctxMenuRef}
+          menuWidth={menuWidth}
+          menuHeight={menuHeight}
+          item={item}
+          isVideo={isVideo}
+          onClose={() => setCtxMenu(null)}
+          onCopy={async () => {
+            await copyPaths([item.path]);
+            showToast(t.toasts.copied.replace("{count}", "1"));
           }}
-          onClick={(e) => e.stopPropagation()}
-          onContextMenu={(e) => e.preventDefault()}
-          className="fixed z-50 rounded-2xl border border-black/[0.06] bg-white p-1.5 text-[13px] shadow-2xl dark:border-white/10 dark:bg-[#2D2D2D]"
-        >
-          <button
-            type="button"
-            onClick={async () => {
-              setCtxMenu(null);
-              await copyPaths([item.path]);
-              showToast(t.toasts.copied.replace("{count}", "1"));
-            }}
-            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-neutral-800 hover:bg-black/[0.04] dark:text-neutral-200 dark:hover:bg-white/[0.06]"
-          >
-            <Copy className="h-4 w-4 text-neutral-500" />
-            <span>{t.actions.copy}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={async () => {
-              setCtxMenu(null);
-              await cutSelectedPaths([item.path]);
-              showToast(t.toasts.cut.replace("{count}", "1"));
-            }}
-            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-neutral-800 hover:bg-black/[0.04] dark:text-neutral-200 dark:hover:bg-white/[0.06]"
-          >
-            <Scissors className="h-4 w-4 text-neutral-500" />
-            <span>{t.actions.cut}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setCtxMenu(null);
-              setRenameTarget({ path: item.path, currentName: item.name });
-            }}
-            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-neutral-800 hover:bg-black/[0.04] dark:text-neutral-200 dark:hover:bg-white/[0.06]"
-          >
-            <Edit3 className="h-4 w-4 text-neutral-500" />
-            <span>{t.actions.rename}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setCtxMenu(null);
-              setConfirmDelete({ kind: "recycle", paths: [item.path] });
-            }}
-            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
-          >
-            <Trash2 className="h-4 w-4" />
-            <span>{t.actions.deleteRecycle}</span>
-          </button>
-
-          <div className="my-1 border-t border-neutral-200/80 dark:border-[#3D3D3D]" />
-
-          {!isVideo && (
-            <button
-              type="button"
-              onClick={() => {
-                setCtxMenu(null);
-                void runSetWallpaper();
-              }}
-              className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-neutral-800 hover:bg-black/[0.04] dark:text-neutral-200 dark:hover:bg-white/[0.06]"
-            >
-              <ImageIcon className="h-4 w-4 text-neutral-500" />
-              <span>{t.actions.setAsWallpaper}</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => {
-              setCtxMenu(null);
-              void winRevealInExplorer(item.path);
-            }}
-            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-neutral-800 hover:bg-black/[0.04] dark:text-neutral-200 dark:hover:bg-white/[0.06]"
-          >
-            <FolderSearch className="h-4 w-4 text-neutral-500" />
-            <span>{t.actions.revealExplorer}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setCtxMenu(null);
-              void winOpenDefaultApp(item.path);
-            }}
-            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-neutral-800 hover:bg-black/[0.04] dark:text-neutral-200 dark:hover:bg-white/[0.06]"
-          >
-            <ExternalLink className="h-4 w-4 text-neutral-500" />
-            <span>{t.actions.openDefaultApp}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setCtxMenu(null);
-              setShowInfo((v) => !v);
-            }}
-            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-neutral-800 hover:bg-black/[0.04] dark:text-neutral-200 dark:hover:bg-white/[0.06]"
-          >
-            <Info className="h-4 w-4 text-neutral-500" />
-            <span>{t.actions.details}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setCtxMenu(null);
-              void runPrint();
-            }}
-            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-neutral-800 hover:bg-black/[0.04] dark:text-neutral-200 dark:hover:bg-white/[0.06]"
-          >
-            <Printer className="h-4 w-4 text-neutral-500" />
-            <span>{t.actions.print}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setCtxMenu(null);
-              void winOpenProperties(item.path);
-            }}
-            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-neutral-800 hover:bg-black/[0.04] dark:text-neutral-200 dark:hover:bg-white/[0.06]"
-          >
-            <Info className="h-4 w-4 text-neutral-500" />
-            <span>{t.actions.properties}</span>
-          </button>
-        </div>
+          onCut={async () => {
+            await cutSelectedPaths([item.path]);
+            showToast(t.toasts.cut.replace("{count}", "1"));
+          }}
+          onRename={() => setRenameTarget({ path: item.path, currentName: item.name })}
+          onDelete={() => setConfirmDelete({ kind: "recycle", paths: [item.path] })}
+          onSetWallpaper={runSetWallpaper}
+          onToggleInfo={() => setShowInfo((v) => !v)}
+          onPrint={runPrint}
+        />
       )}
 
       {trimOpen && isVideo && (

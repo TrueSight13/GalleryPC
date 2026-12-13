@@ -920,116 +920,78 @@ pub fn list_favorite_folder_nodes(
     }
 
     let mut stmt = conn.prepare(
-        "SELECT path, parent_dir_key, size, created_at, modified_at, taken_at FROM media_items",
+        "SELECT path, size, created_at, modified_at, taken_at
+         FROM media_items
+         WHERE parent_dir_key = ?1 OR (parent_dir_key >= ?2 AND parent_dir_key < ?3)",
     )?;
-    let media_rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, i64>(4)?,
-            row.get::<_, Option<i64>>(5)?,
-        ))
-    })?;
-    let mut all_media = Vec::new();
-    for r in media_rows {
-        all_media.push(r?);
-    }
 
-    struct FavAgg {
-        dir_norm: String,
-        dir_key: String,
-        dir_prefix: String,
-        name: String,
-        max_created: i64,
-        max_modified: i64,
-        max_taken: Option<i64>,
-        count: usize,
-        fav_count: usize,
-        total_size: i64,
-        best_cover: Option<(i64, String, i64, i64)>,
-        has_children: bool,
-    }
-
-    let mut aggs: Vec<FavAgg> = Vec::with_capacity(fav_dirs.len());
+    let mut nodes = Vec::with_capacity(fav_dirs.len());
     for dir_norm in fav_dirs {
         let dir_path = Path::new(&dir_norm);
         let name = folder_display_name(dir_path);
-        let (dir_created, dir_modified) = dir_timestamps(dir_path);
+        let (mut max_created, mut max_modified) = dir_timestamps(dir_path);
         let has_children = folder_has_subdirectories(dir_path);
         let dir_key = normalize_path_key(&dir_norm);
-        let dir_prefix = if dir_key.ends_with('\\') {
-            dir_key.clone()
-        } else {
-            format!("{dir_key}\\")
-        };
-        aggs.push(FavAgg {
-            dir_norm,
-            dir_key,
-            dir_prefix,
-            name,
-            max_created: dir_created,
-            max_modified: dir_modified,
-            max_taken: None,
-            count: 0,
-            fav_count: 0,
-            total_size: 0,
-            best_cover: None,
-            has_children,
-        });
-    }
+        let (range_start, range_end) = prefix_range_bounds(&dir_key);
 
-    for (m_path, m_parent_key, m_size, m_created, m_mod, m_taken) in &all_media {
-        let mut is_media_fav: Option<bool> = None;
-        for agg in &mut aggs {
-            if *m_parent_key == agg.dir_key || m_parent_key.starts_with(agg.dir_prefix.as_str()) {
-                agg.count += 1;
-                agg.total_size += *m_size;
-                if *m_created > agg.max_created {
-                    agg.max_created = *m_created;
-                }
-                if *m_mod > agg.max_modified {
-                    agg.max_modified = *m_mod;
-                }
-                let fav = *is_media_fav.get_or_insert_with(|| fav_set.contains(&normalize_path_key(m_path)));
-                if fav {
-                    agg.fav_count += 1;
-                }
-                let ts = m_taken.unwrap_or(*m_mod);
-                if agg.max_taken.map_or(true, |prev| ts > prev) {
-                    agg.max_taken = Some(ts);
-                }
-                if agg
-                    .best_cover
-                    .as_ref()
-                    .map_or(true, |(best_ts, _, _, _)| ts > *best_ts)
-                {
-                    agg.best_cover = Some((ts, m_path.clone(), *m_mod, *m_size));
-                }
+        let mut max_taken: Option<i64> = None;
+        let mut count: usize = 0;
+        let mut fav_count: usize = 0;
+        let mut total_size: i64 = 0;
+        let mut best_cover: Option<(i64, String, i64, i64)> = None;
+
+        let rows = stmt.query_map(params![dir_key, range_start, range_end], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+            ))
+        })?;
+
+        for row in rows {
+            let (m_path, m_size, m_created, m_mod, m_taken) = row?;
+            count += 1;
+            total_size += m_size;
+            if m_created > max_created {
+                max_created = m_created;
+            }
+            if m_mod > max_modified {
+                max_modified = m_mod;
+            }
+            if fav_set.contains(&normalize_path_key(&m_path)) {
+                fav_count += 1;
+            }
+            let ts = m_taken.unwrap_or(m_mod);
+            if max_taken.map_or(true, |prev| ts > prev) {
+                max_taken = Some(ts);
+            }
+            if best_cover
+                .as_ref()
+                .map_or(true, |(best_ts, _, _, _)| ts > *best_ts)
+            {
+                best_cover = Some((ts, m_path, m_mod, m_size));
             }
         }
-    }
 
-    let mut nodes = Vec::with_capacity(aggs.len());
-    for agg in aggs {
-        let (cover_path, cover_modified_at, cover_size) = match agg.best_cover {
+        let (cover_path, cover_modified_at, cover_size) = match best_cover {
             Some((_, cp, cm, cs)) => (Some(cp), Some(cm), Some(cs)),
             None => (None, None, None),
         };
         nodes.push(SubfolderNode {
-            path: agg.dir_norm,
-            name: agg.name,
-            item_count: agg.count,
-            favorite_count: agg.fav_count,
-            total_size: agg.total_size,
-            created_at: agg.max_created,
-            modified_at: agg.max_modified,
-            latest_taken_at: agg.max_taken,
+            path: dir_norm,
+            name,
+            item_count: count,
+            favorite_count: fav_count,
+            total_size,
+            created_at: max_created,
+            modified_at: max_modified,
+            latest_taken_at: max_taken,
             cover_path,
             cover_modified_at,
             cover_size,
-            has_children: agg.has_children,
+            has_children,
             is_favorite: true,
         });
     }

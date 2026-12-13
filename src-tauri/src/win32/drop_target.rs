@@ -146,7 +146,10 @@ fn extract_img_src_from_html(html: &str) -> Option<String> {
                 }
             }
         }
-        search_from = tag_end.saturating_add(1);
+        if tag_end >= html.len() {
+            break;
+        }
+        search_from = tag_end + 1;
     }
     None
 }
@@ -487,5 +490,21 @@ pub fn install_unified_drop_target(app: AppHandle, main_hwnd_raw: isize) {
                 registered.insert(key);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_img_src_handles_unclosed_tag_without_panicking() {
+        assert_eq!(
+            extract_img_src_from_html("<img src=\"https://example.com/a.jpg\""),
+            Some("https://example.com/a.jpg".to_string())
+        );
+        // Unclosed <img tag with no valid src must break cleanly instead of slicing out of bounds
+        assert_eq!(extract_img_src_from_html("<img alt=\"broken\""), None);
+        assert_eq!(extract_img_src_from_html("<img src=\"javascript:alert(1)\""), None);
     }
 }

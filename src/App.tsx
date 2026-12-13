@@ -14,12 +14,10 @@ import { SettingsModal } from "@/features/settings/SettingsModal";
 import { Sidebar } from "@/features/sidebar/Sidebar";
 import { TabBar } from "@/features/toolbar/TabBar";
 import { Toolbar } from "@/features/toolbar/Toolbar";
+import { ViewerApp } from "@/features/viewer/ViewerApp";
+import { useExternalDragDrop } from "@/hooks/useExternalDragDrop";
 import { useT } from "@/i18n";
 import {
-  fileDownloadUrlToFolder,
-  fileSaveBytesToFolder,
-  filterExistingDirs,
-  getViewerFiles,
   isTauriEnv,
   type ScanProgress,
   takeLaunchTarget,
@@ -57,100 +55,6 @@ function FolderDragGhost() {
 const isViewerWindow =
   typeof window !== "undefined" &&
   new URLSearchParams(window.location.search).get("window") === "viewer";
-
-function ViewerApp() {
-  const theme = useAppStore((s) => s.theme);
-  const openLooseFiles = useGalleryStore((s) => s.openLooseFiles);
-  const toast = useGalleryStore((s) => s.toast);
-
-  useEffect(() => {
-    document.documentElement.classList.toggle("dark", theme === "dark");
-    if (isTauriEnv()) {
-      void getCurrentWindow()
-        .setTheme(theme === "dark" ? "dark" : "light")
-        .catch(() => {});
-    }
-  }, [theme]);
-
-  useEffect(() => {
-    const onSelectStart = (e: Event) => {
-      const rawTarget = e.target;
-      const el =
-        rawTarget instanceof Element
-          ? rawTarget
-          : rawTarget instanceof Node
-            ? rawTarget.parentElement
-            : null;
-      if (el?.closest('input, textarea, [contenteditable="true"], .select-text')) {
-        return;
-      }
-      e.preventDefault();
-    };
-    const onContextMenu = (e: MouseEvent) => {
-      const rawTarget = e.target;
-      const el =
-        rawTarget instanceof Element
-          ? rawTarget
-          : rawTarget instanceof Node
-            ? rawTarget.parentElement
-            : null;
-      if (el?.closest('input, textarea, [contenteditable="true"]')) {
-        return;
-      }
-      e.preventDefault();
-    };
-    window.addEventListener("selectstart", onSelectStart);
-    window.addEventListener("contextmenu", onContextMenu);
-    return () => {
-      window.removeEventListener("selectstart", onSelectStart);
-      window.removeEventListener("contextmenu", onContextMenu);
-    };
-  }, []);
-
-  useEffect(() => {
-    void (async () => {
-      const initial = await getViewerFiles();
-      if (initial.length > 0) {
-        await openLooseFiles(initial);
-      }
-    })();
-
-    if (!isTauriEnv()) return;
-
-    let unlistenViewer: (() => void) | undefined;
-    void listen<string[]>("viewer-open-files", (event) => {
-      if (Array.isArray(event.payload) && event.payload.length > 0) {
-        void openLooseFiles(event.payload);
-      }
-    }).then((fn) => {
-      unlistenViewer = fn;
-    });
-
-    return () => {
-      unlistenViewer?.();
-    };
-  }, [openLooseFiles]);
-
-  return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#F7F7F8] text-neutral-900 dark:bg-[#202020] dark:text-neutral-100">
-      <LightboxModal />
-      <ContextMenu />
-      <ActionModals />
-
-      {toast && (
-        <div
-          className={`pointer-events-none fixed bottom-5 left-1/2 z-50 -translate-x-1/2 rounded-full px-4 py-2 text-xs font-medium text-white shadow-xl backdrop-blur ${
-            toast.tone === "error"
-              ? "bg-rose-600/95"
-              : "bg-neutral-900/90 dark:bg-neutral-800/95"
-          }`}
-        >
-          {toast.text}
-        </div>
-      )}
-    </div>
-  );
-}
 
 function MainApp() {
   const t = useT();
@@ -194,20 +98,11 @@ function MainApp() {
   const openLooseFile = useGalleryStore((s) => s.openLooseFile);
   const openTempFolder = useGalleryStore((s) => s.openTempFolder);
   const openTempFolderInNewTab = useGalleryStore((s) => s.openTempFolderInNewTab);
-  const setPendingFolderDrop = useGalleryStore((s) => s.setPendingFolderDrop);
   const toast = useGalleryStore((s) => s.toast);
   const showToast = useGalleryStore((s) => s.showToast);
   const setScanProgress = useGalleryStore((s) => s.setScanProgress);
-  const moveOrCopyPaths = useGalleryStore((s) => s.moveOrCopyPaths);
-  const setNativeDropTargetPath = useGalleryStore(
-    (s) => s.setNativeDropTargetPath,
-  );
-  const setNativeDropTargetTabId = useGalleryStore(
-    (s) => s.setNativeDropTargetTabId,
-  );
-  const setNativePinDropOver = useGalleryStore((s) => s.setNativePinDropOver);
 
-  const [externalDragOver, setExternalDragOver] = useState(false);
+  const externalDragOver = useExternalDragDrop();
   const [debouncedSearch, setDebouncedSearch] = useState(searchQuery);
   const prevTabNavRef = useRef({ activeTabId, activeNav, activeFolderPath });
   const prevTabIdForSelRef = useRef(activeTabId);
@@ -224,9 +119,6 @@ function MainApp() {
   const refreshTimerRef = useRef<number | null>(null);
   const inFlightRefreshRef = useRef(false);
   const pendingRefreshRef = useRef(false);
-  const ctrlPressedRef = useRef(false);
-  const shiftPressedRef = useRef(false);
-  const internalDragActiveRef = useRef(false);
 
   useEffect(() => {
     const prev = prevTabNavRef.current;
@@ -252,41 +144,6 @@ function MainApp() {
     }
   }, [theme]);
 
-  useEffect(() => {
-    const onSelectStart = (e: Event) => {
-      const rawTarget = e.target;
-      const el =
-        rawTarget instanceof Element
-          ? rawTarget
-          : rawTarget instanceof Node
-            ? rawTarget.parentElement
-            : null;
-      if (el?.closest('input, textarea, [contenteditable="true"], .select-text')) {
-        return;
-      }
-      e.preventDefault();
-    };
-    const onContextMenu = (e: MouseEvent) => {
-      const rawTarget = e.target;
-      const el =
-        rawTarget instanceof Element
-          ? rawTarget
-          : rawTarget instanceof Node
-            ? rawTarget.parentElement
-            : null;
-      if (el?.closest('input, textarea, [contenteditable="true"]')) {
-        return;
-      }
-      e.preventDefault();
-    };
-    window.addEventListener("selectstart", onSelectStart);
-    window.addEventListener("contextmenu", onContextMenu);
-    return () => {
-      window.removeEventListener("selectstart", onSelectStart);
-      window.removeEventListener("contextmenu", onContextMenu);
-    };
-  }, []);
-
   // Initial load & listen for Rust watcher/scanner events (throttled for smooth Phase 2 updates)
   useEffect(() => {
     void (async () => {
@@ -309,7 +166,6 @@ function MainApp() {
 
     let unlistenLib: (() => void) | undefined;
     let unlistenProgress: (() => void) | undefined;
-    let unlistenDrop: (() => void) | undefined;
     let unlistenTempFolder: (() => void) | undefined;
 
     const scheduleLibraryRefresh = () => {
@@ -352,497 +208,20 @@ function MainApp() {
       unlistenTempFolder = fn;
     });
 
-    const onModifierKey = (e: KeyboardEvent) => {
-      ctrlPressedRef.current = e.ctrlKey;
-      shiftPressedRef.current = e.shiftKey;
-    };
-    const onBlur = () => {
-      ctrlPressedRef.current = false;
-      shiftPressedRef.current = false;
-    };
-    const onNativeDragStart = () => {
-      internalDragActiveRef.current = true;
-    };
-    const onNativeDragEnd = () => {
-      internalDragActiveRef.current = false;
-      setNativeDropTargetPath(null);
-      setNativePinDropOver(false);
-      setExternalDragOver(false);
-    };
-    window.addEventListener("keydown", onModifierKey);
-    window.addEventListener("keyup", onModifierKey);
-    window.addEventListener("blur", onBlur);
-    window.addEventListener("gallerypc-native-drag-start", onNativeDragStart);
-    window.addEventListener("gallerypc-native-drag-end", onNativeDragEnd);
-
-    const findDropFolderAt = (pos?: { x: number; y: number }): string | null => {
-      if (!pos) return null;
-      const dpr = window.devicePixelRatio || 1;
-      const cssX = pos.x / dpr;
-      const cssY = pos.y / dpr;
-      const els = document.elementsFromPoint(cssX, cssY);
-      for (const el of els) {
-        const target = (el as HTMLElement).closest?.("[data-drop-folder-path]");
-        if (target) {
-          return target.getAttribute("data-drop-folder-path");
-        }
-      }
-      return null;
-    };
-
-    const isPinDropZoneAt = (pos?: { x: number; y: number }): boolean => {
-      if (!pos) return false;
-      const dpr = window.devicePixelRatio || 1;
-      const cssX = pos.x / dpr;
-      const cssY = pos.y / dpr;
-      const els = document.elementsFromPoint(cssX, cssY);
-      return els.some(
-        (el) => !!(el as HTMLElement).closest?.("[data-pin-drop-zone]"),
-      );
-    };
-
-    const findDropTabIdAt = (pos?: { x: number; y: number }): string | null => {
-      if (!pos) return null;
-      const dpr = window.devicePixelRatio || 1;
-      const cssX = pos.x / dpr;
-      const cssY = pos.y / dpr;
-      const els = document.elementsFromPoint(cssX, cssY);
-      for (const el of els) {
-        const target = (el as HTMLElement).closest?.("[data-tab-id]");
-        if (target) {
-          return target.getAttribute("data-tab-id");
-        }
-      }
-      return null;
-    };
-
-    const getParentDir = (p: string): string => {
-      const trimmed = p.replace(/[\\/]+$/, "");
-      const idx = Math.max(trimmed.lastIndexOf("\\"), trimmed.lastIndexOf("/"));
-      return idx > 0 ? trimmed.slice(0, idx) : "";
-    };
-
-    let tabHoverTimer: number | null = null;
-    let tabHoverId: string | null = null;
-    const clearTabHover = () => {
-      if (tabHoverTimer !== null) {
-        window.clearTimeout(tabHoverTimer);
-        tabHoverTimer = null;
-      }
-      tabHoverId = null;
-      setNativeDropTargetTabId(null);
-    };
-
-    const isSameDrive = (srcPath: string, dstPath: string): boolean => {
-      const m1 = /^([a-zA-Z]):/.exec(srcPath.trim());
-      const m2 = /^([a-zA-Z]):/.exec(dstPath.trim());
-      return !!m1 && !!m2 && m1[1].toLowerCase() === m2[1].toLowerCase();
-    };
-
-    const isInternalHtmlDrag = (dt: DataTransfer | null): boolean => {
-      if (!dt) return false;
-      return (
-        dt.types.includes("application/x-gallerypc-paths") ||
-        dt.types.includes("application/x-gallerypc-thispc-folder") ||
-        dt.types.includes("application/x-gallerypc-pin-folder") ||
-        dt.types.includes("application/x-gallerypc-pin-reorder")
-      );
-    };
-
-    const extractBrowserUrl = (dt: DataTransfer): string | null => {
-      const uriList = dt.getData("text/uri-list");
-      if (uriList) {
-        const line = uriList
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .find((l) => l.length > 0 && !l.startsWith("#"));
-        if (line) return line;
-      }
-      const html = dt.getData("text/html");
-      if (html) {
-        const match = /<img[^>]+src=["']([^"']+)["']/i.exec(html);
-        if (match?.[1]) return match[1].replace(/&amp;/g, "&");
-      }
-      const plain = dt.getData("text/plain")?.trim();
-      if (
-        plain &&
-        (plain.startsWith("http://") ||
-          plain.startsWith("https://") ||
-          plain.startsWith("data:image/"))
-      ) {
-        return plain;
-      }
-      return null;
-    };
-
-    const onWindowDragOver = (e: DragEvent) => {
-      const dt = e.dataTransfer;
-      if (!dt || isInternalHtmlDrag(dt) || internalDragActiveRef.current) return;
-      if (
-        dt.types.includes("text/uri-list") ||
-        dt.types.includes("text/html") ||
-        dt.types.includes("Files")
-      ) {
-        e.preventDefault();
-        dt.dropEffect = "copy";
-      }
-    };
-
-    const onWindowDrop = (e: DragEvent) => {
-      const dt = e.dataTransfer;
-      if (!dt || isInternalHtmlDrag(dt) || internalDragActiveRef.current) return;
-      const targetEl = (e.target as HTMLElement | null)?.closest?.(
-        "[data-drop-folder-path]",
-      );
-      const currentState = useAppStore.getState();
-      const targetDir =
-        targetEl?.getAttribute("data-drop-folder-path") ??
-        (currentState.activeNav === "folder"
-          ? currentState.activeFolderPath
-          : null);
-      if (!targetDir || !isTauriEnv()) return;
-
-      // 1. Browser synthesized File/Blob drop
-      if (dt.files && dt.files.length > 0) {
-        // Ignore OS local file drops (handled by Tauri native onDragDropEvent)
-        const browserUrl = extractBrowserUrl(dt);
-        const firstFile = dt.files[0];
-        if (!browserUrl && firstFile.size === 0) return;
-        e.preventDefault();
-        e.stopPropagation();
-        void (async () => {
-          try {
-            let savedCount = 0;
-            for (const f of Array.from(dt.files)) {
-              if (f.size === 0) continue;
-              const buf = await f.arrayBuffer();
-              await fileSaveBytesToFolder(
-                targetDir,
-                f.name || "browser_image.png",
-                Array.from(new Uint8Array(buf)),
-              );
-              savedCount++;
-            }
-            if (savedCount > 0) {
-              showToast(t.toasts.browserDropSaved);
-            }
-          } catch (err) {
-            showToast(String(err), "error");
-          }
-        })();
-        return;
-      }
-
-      // 2. Browser image URL or data:image base64 drop
-      const url = extractBrowserUrl(dt);
-      if (!url) return;
-      e.preventDefault();
-      e.stopPropagation();
-      void (async () => {
-        try {
-          if (url.startsWith("data:image/")) {
-            const match = /^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/i.exec(url);
-            if (!match) return;
-            const ext = match[1].toLowerCase().replace("jpeg", "jpg");
-            const binStr = atob(match[2]);
-            const bytes = new Array<number>(binStr.length);
-            for (let i = 0; i < binStr.length; i++) {
-              bytes[i] = binStr.charCodeAt(i);
-            }
-            await fileSaveBytesToFolder(targetDir, `web_image.${ext}`, bytes);
-            showToast(t.toasts.browserDropSaved);
-          } else if (url.startsWith("http://") || url.startsWith("https://")) {
-            await fileDownloadUrlToFolder(targetDir, url);
-            showToast(t.toasts.browserDropSaved);
-          }
-        } catch (err) {
-          showToast(String(err), "error");
-        }
-      })();
-    };
-
-    window.addEventListener("dragover", onWindowDragOver);
-    window.addEventListener("drop", onWindowDrop);
-
-    type OleDragPayload =
-      | { type: "over"; source: "files" | "browser"; x: number; y: number }
-      | { type: "leave" }
-      | {
-          type: "dropFiles";
-          paths: string[];
-          x: number;
-          y: number;
-          ctrl: boolean;
-          shift: boolean;
-        }
-      | { type: "dropBrowser"; url: string; x: number; y: number };
-
-    void listen<OleDragPayload>("ole-drag-event", (event) => {
-      const payload = event.payload;
-      const gState = useGalleryStore.getState();
-
-      // Route Explorer drags into AddFolderModal when it is open
-      if (gState.addFolderModalOpen) {
-        if (payload.type === "over") {
-          setExternalDragOver(false);
-          setNativeDropTargetPath(null);
-          gState.setAddFolderDragHover(payload.source === "files");
-        } else if (payload.type === "leave") {
-          gState.setAddFolderDragHover(false);
-        } else if (payload.type === "dropFiles") {
-          gState.setAddFolderDragHover(false);
-          const paths = payload.paths ?? [];
-          if (paths.length === 0) return;
-          void filterExistingDirs(paths).then(async (dirs) => {
-            if (dirs.length === 0) {
-              showToast(t.gallery.dropNonFolderWarn, "error");
-              return;
-            }
-            const cur = useGalleryStore.getState();
-            if (cur.stagedAddFolders.length > 0) {
-              cur.appendStagedAddFolders(dirs);
-            } else {
-              cur.setAddFolderModalOpen(false);
-              const currentState = useAppStore.getState();
-              const resolvedDir =
-                currentState.activeNav === "folder"
-                  ? currentState.activeFolderPath
-                  : null;
-              const targetName = resolvedDir
-                ? resolvedDir.split("\\").filter(Boolean).pop() || resolvedDir
-                : t.sidebar.thisPc;
-              cur.setPendingFolderDrop({
-                folderPaths: dirs,
-                targetDir: resolvedDir,
-                targetName,
-                isThisPcTarget: !resolvedDir,
-                ctrl: payload.ctrl,
-                shift: payload.shift,
-              });
-            }
-          });
-        }
-        return;
-      }
-
-      if (payload.type === "over") {
-        const hoveredTabId = findDropTabIdAt({ x: payload.x, y: payload.y });
-        const curActiveTabId = useAppStore.getState().activeTabId;
-        if (hoveredTabId && hoveredTabId !== curActiveTabId) {
-          setNativeDropTargetTabId(hoveredTabId);
-          if (tabHoverId !== hoveredTabId) {
-            if (tabHoverTimer !== null) window.clearTimeout(tabHoverTimer);
-            tabHoverId = hoveredTabId;
-            tabHoverTimer = window.setTimeout(() => {
-              tabHoverTimer = null;
-              useAppStore.getState().switchTab(hoveredTabId);
-              setNativeDropTargetTabId(null);
-            }, 350);
-          }
-        } else {
-          clearTabHover();
-        }
-
-        const folderTarget = findDropFolderAt({ x: payload.x, y: payload.y });
-        const pinOver =
-          !folderTarget && isPinDropZoneAt({ x: payload.x, y: payload.y });
-        setNativeDropTargetPath(folderTarget);
-        setNativePinDropOver(pinOver);
-        setExternalDragOver(
-          !internalDragActiveRef.current &&
-            !hoveredTabId &&
-            !folderTarget &&
-            !pinOver &&
-            payload.source === "files",
-        );
-      } else if (payload.type === "leave") {
-        clearTabHover();
-        setExternalDragOver(false);
-        setNativeDropTargetPath(null);
-        setNativePinDropOver(false);
-      } else if (payload.type === "dropFiles") {
-        const droppedTabId = findDropTabIdAt({ x: payload.x, y: payload.y });
-        clearTabHover();
-        setExternalDragOver(false);
-        setNativeDropTargetPath(null);
-        setNativePinDropOver(false);
-        const paths = payload.paths ?? [];
-        if (paths.length === 0) return;
-
-        const folderTarget = findDropFolderAt({ x: payload.x, y: payload.y });
-        const droppedTab = droppedTabId
-          ? useAppStore.getState().tabs.find((tb) => tb.id === droppedTabId)
-          : undefined;
-        const droppedTabFolder =
-          droppedTab?.nav === "folder" ? droppedTab.folderPath : null;
-        const droppedOnPin =
-          !folderTarget &&
-          !droppedTabFolder &&
-          isPinDropZoneAt({ x: payload.x, y: payload.y });
-        const isInternal = internalDragActiveRef.current;
-        const ctrl = payload.ctrl || ctrlPressedRef.current;
-        const shift = payload.shift || shiftPressedRef.current;
-
-        if (droppedOnPin) {
-          void filterExistingDirs(paths).then((dirs) => {
-            const app = useAppStore.getState();
-            for (const dir of dirs) {
-              const name = dir.split("\\").filter(Boolean).pop() || dir;
-              app.pinFolder(dir, name);
-            }
-          });
-          return;
-        }
-
-        if (isInternal) {
-          const curApp = useAppStore.getState();
-          const openFolderTarget =
-            curApp.activeNav === "folder" ? curApp.activeFolderPath : null;
-          const destDir = folderTarget ?? droppedTabFolder ?? openFolderTarget;
-          if (destDir) {
-            const destNorm = destDir.replace(/[\\/]+$/, "").toLowerCase();
-            const validPaths = paths.filter((p) => {
-              const pNorm = p.replace(/[\\/]+$/, "").toLowerCase();
-              const parentNorm = getParentDir(p).toLowerCase();
-              return pNorm !== destNorm && parentNorm !== destNorm;
-            });
-            if (validPaths.length === 0) return;
-            const isMove = !ctrl;
-            void moveOrCopyPaths(validPaths, destDir, isMove)
-              .then((done) => {
-                if (!done) return;
-                const msg = (
-                  isMove ? t.toasts.moved : t.toasts.copiedFiles
-                ).replace("{count}", String(validPaths.length));
-                showToast(msg);
-              })
-              .catch((err) => showToast(String(err), "error"));
-          }
-          return;
-        }
-
-        void filterExistingDirs(paths).then((dirs) => {
-          const currentState = useAppStore.getState();
-          const openFolderTarget =
-            currentState.activeNav === "folder"
-              ? currentState.activeFolderPath
-              : null;
-
-          // If dropped items are folders from Explorer, ask user: Add to target OR Open Temp Folder in New Tab
-          if (dirs.length > 0 && dirs.length === paths.length) {
-            const resolvedDir = folderTarget ?? openFolderTarget;
-            const isThisPcTarget = !resolvedDir;
-            const targetName = resolvedDir
-              ? resolvedDir.split("\\").filter(Boolean).pop() || resolvedDir
-              : t.sidebar.thisPc;
-            setPendingFolderDrop({
-              folderPaths: dirs,
-              targetDir: resolvedDir,
-              targetName,
-              isThisPcTarget,
-              ctrl,
-              shift,
-            });
-            return;
-          }
-
-          const destDir = folderTarget ?? openFolderTarget;
-          if (!destDir) {
-            showToast(t.gallery.dropNonFolderWarn, "error");
-            return;
-          }
-          const validPaths = paths.filter(
-            (p) => p.toLowerCase() !== destDir.toLowerCase(),
-          );
-          if (validPaths.length === 0) return;
-          const sameDrive = isSameDrive(validPaths[0], destDir);
-          const isMove = sameDrive ? !ctrl : shift;
-          void moveOrCopyPaths(validPaths, destDir, isMove)
-            .then((done) => {
-              if (!done) return;
-              const msg = (
-                isMove ? t.toasts.moved : t.toasts.copiedFiles
-              ).replace("{count}", String(validPaths.length));
-              showToast(msg);
-            })
-            .catch((err) => showToast(String(err), "error"));
-        });
-      } else if (payload.type === "dropBrowser") {
-        clearTabHover();
-        setExternalDragOver(false);
-        setNativeDropTargetPath(null);
-        const folderTarget = findDropFolderAt({ x: payload.x, y: payload.y });
-        const currentState = useAppStore.getState();
-        const targetDir =
-          folderTarget ??
-          (currentState.activeNav === "folder"
-            ? currentState.activeFolderPath
-            : null);
-        if (!targetDir) {
-          showToast(t.gallery.dropNonFolderWarn, "error");
-          return;
-        }
-        const url = payload.url;
-        void (async () => {
-          try {
-            if (url.startsWith("data:image/")) {
-              const match = /^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/i.exec(
-                url,
-              );
-              if (!match) return;
-              const ext = match[1].toLowerCase().replace("jpeg", "jpg");
-              const binStr = atob(match[2]);
-              const bytes = new Array<number>(binStr.length);
-              for (let i = 0; i < binStr.length; i++) {
-                bytes[i] = binStr.charCodeAt(i);
-              }
-              await fileSaveBytesToFolder(targetDir, `web_image.${ext}`, bytes);
-              showToast(t.toasts.browserDropSaved);
-            } else if (
-              url.startsWith("http://") ||
-              url.startsWith("https://")
-            ) {
-              await fileDownloadUrlToFolder(targetDir, url);
-              showToast(t.toasts.browserDropSaved);
-            }
-            await refreshFolders();
-            await refreshQuery();
-          } catch (err) {
-            showToast(String(err), "error");
-          }
-        })();
-      }
-    }).then((fn) => {
-      unlistenDrop = fn;
-    });
-
     return () => {
-      clearTabHover();
       if (refreshTimerRef.current) window.clearTimeout(refreshTimerRef.current);
-      window.removeEventListener("keydown", onModifierKey);
-      window.removeEventListener("keyup", onModifierKey);
-      window.removeEventListener("blur", onBlur);
-      window.removeEventListener("gallerypc-native-drag-start", onNativeDragStart);
-      window.removeEventListener("gallerypc-native-drag-end", onNativeDragEnd);
-      window.removeEventListener("dragover", onWindowDragOver);
-      window.removeEventListener("drop", onWindowDrop);
       unlistenLib?.();
       unlistenProgress?.();
-      unlistenDrop?.();
       unlistenTempFolder?.();
     };
   }, [
     loadAppVersion,
+    openLooseFile,
+    openTempFolder,
+    openTempFolderInNewTab,
     refreshFolders,
     refreshQuery,
-    moveOrCopyPaths,
-    setNativeDropTargetPath,
     setScanProgress,
-    showToast,
-    t.toasts.folderAdded,
-    t.toasts.moved,
-    t.toasts.copiedFiles,
-    t.gallery.dropNonFolderWarn,
   ]);
 
   // Re-query SQLite whenever active view, filters, or sort change
@@ -995,11 +374,6 @@ function MainApp() {
         !e.altKey &&
         !e.metaKey
       ) {
-        if (quickLookIndex !== null) {
-          e.preventDefault();
-          setQuickLookIndex(null);
-          return;
-        }
         const preferred =
           (anchorPath && selectedPaths.has(anchorPath)
             ? items.findIndex((i) => i.path === anchorPath)
@@ -1259,9 +633,40 @@ export function App() {
         searchEl?.select();
       }
     };
+    const onSelectStart = (e: Event) => {
+      const rawTarget = e.target;
+      const el =
+        rawTarget instanceof Element
+          ? rawTarget
+          : rawTarget instanceof Node
+            ? rawTarget.parentElement
+            : null;
+      if (el?.closest('input, textarea, [contenteditable="true"], .select-text')) {
+        return;
+      }
+      e.preventDefault();
+    };
+    const onContextMenu = (e: MouseEvent) => {
+      const rawTarget = e.target;
+      const el =
+        rawTarget instanceof Element
+          ? rawTarget
+          : rawTarget instanceof Node
+            ? rawTarget.parentElement
+            : null;
+      if (el?.closest('input, textarea, [contenteditable="true"]')) {
+        return;
+      }
+      e.preventDefault();
+    };
     window.addEventListener("keydown", onBlockBrowserShortcuts, { capture: true });
-    return () =>
+    window.addEventListener("selectstart", onSelectStart);
+    window.addEventListener("contextmenu", onContextMenu);
+    return () => {
       window.removeEventListener("keydown", onBlockBrowserShortcuts, { capture: true });
+      window.removeEventListener("selectstart", onSelectStart);
+      window.removeEventListener("contextmenu", onContextMenu);
+    };
   }, []);
 
   return isViewerWindow ? <ViewerApp /> : <MainApp />;

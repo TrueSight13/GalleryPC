@@ -3,8 +3,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
+
+const WATCHER_DEBOUNCE: Duration = Duration::from_millis(350);
+const WATCHER_MAX_WAIT: Duration = Duration::from_secs(2);
+const WATCHER_MAX_BATCH: usize = 2000;
 
 use crate::db::{is_subpath_or_equal, WatchedFolder};
 use crate::scanner::{fast_index_folder, trigger_background_enrichment};
@@ -39,6 +43,7 @@ impl FolderWatcher {
             .name("folder-watcher-debounce".to_string())
             .spawn(move || {
                 let mut dirty_paths: Vec<PathBuf> = Vec::new();
+                let mut first_dirty_at: Option<Instant> = None;
                 loop {
                     let msg = if dirty_paths.is_empty() {
                         match rx.recv() {
@@ -46,10 +51,20 @@ impl FolderWatcher {
                             Err(_) => return,
                         }
                     } else {
-                        match rx.recv_timeout(Duration::from_millis(350)) {
+                        let remaining_max = first_dirty_at
+                            .map(|t| WATCHER_MAX_WAIT.saturating_sub(t.elapsed()))
+                            .unwrap_or(WATCHER_DEBOUNCE);
+                        let wait = WATCHER_DEBOUNCE.min(remaining_max);
+                        if wait.is_zero() {
+                            Self::flush_dirty(&db_path, &app_handle, &inner_bg, &mut dirty_paths);
+                            first_dirty_at = None;
+                            continue;
+                        }
+                        match rx.recv_timeout(wait) {
                             Ok(ev) => Some(ev),
                             Err(mpsc::RecvTimeoutError::Timeout) => {
                                 Self::flush_dirty(&db_path, &app_handle, &inner_bg, &mut dirty_paths);
+                                first_dirty_at = None;
                                 None
                             }
                             Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -57,8 +72,17 @@ impl FolderWatcher {
                     };
 
                     if let Some(Ok(event)) = msg {
+                        if first_dirty_at.is_none() && !event.paths.is_empty() {
+                            first_dirty_at = Some(Instant::now());
+                        }
                         for p in event.paths {
                             dirty_paths.push(p);
+                        }
+                        if dirty_paths.len() >= WATCHER_MAX_BATCH
+                            || first_dirty_at.is_some_and(|t| t.elapsed() >= WATCHER_MAX_WAIT)
+                        {
+                            Self::flush_dirty(&db_path, &app_handle, &inner_bg, &mut dirty_paths);
+                            first_dirty_at = None;
                         }
                     }
                 }

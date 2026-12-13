@@ -20,6 +20,8 @@ const THUMB_JPEG_QUALITY: u8 = 88;
 const CACHE_SCHEMA_VERSION: &str = "v6";
 const CACHE_VERSION_MARKER: &str = ".cache_version";
 const RAM_LRU_MAX_BYTES: usize = 128 * 1024 * 1024;
+const DISK_CACHE_MAX_BYTES: u64 = 1024 * 1024 * 1024; // 1 GB
+const DISK_CACHE_MAX_FILES: usize = 20_000;
 
 type ThumbCallback = Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>;
 
@@ -258,10 +260,58 @@ fn migrate_cache_dir_if_needed(cache_dir: &Path) {
     let _ = fs::write(&marker_path, CACHE_SCHEMA_VERSION);
 }
 
+fn prune_disk_cache_if_needed(cache_dir: &Path, max_bytes: u64, max_files: usize) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if path.file_name().and_then(|n| n.to_str()) == Some(CACHE_VERSION_MARKER) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let len = meta.len();
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        total_bytes = total_bytes.saturating_add(len);
+        files.push((path, len, modified));
+    }
+
+    if total_bytes <= max_bytes && files.len() <= max_files {
+        return;
+    }
+
+    // Evict oldest-modified thumbnails first until within both byte and file-count caps
+    files.sort_unstable_by_key(|(_, _, modified)| *modified);
+    let mut remaining = files.len();
+    for (path, len, _) in files {
+        if total_bytes <= max_bytes && remaining <= max_files {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+            remaining = remaining.saturating_sub(1);
+        }
+    }
+}
+
 impl ThumbnailService {
     pub fn new(cache_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&cache_dir);
         migrate_cache_dir_if_needed(&cache_dir);
+        let prune_dir = cache_dir.clone();
+        let _ = thread::Builder::new()
+            .name("thumb-cache-prune".to_string())
+            .spawn(move || {
+                prune_disk_cache_if_needed(&prune_dir, DISK_CACHE_MAX_BYTES, DISK_CACHE_MAX_FILES);
+            });
         let ram_cache = Arc::new(Mutex::new(ThumbLru::new(RAM_LRU_MAX_BYTES)));
         let queue = Arc::new((
             Mutex::new(QueueState {
@@ -289,9 +339,9 @@ impl ThumbnailService {
                     let (lock, cvar) = &*q;
                     loop {
                         let job = {
-                            let mut state = lock.lock().unwrap();
+                            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
                             while state.jobs.is_empty() && !state.shutdown {
-                                state = cvar.wait(state).unwrap();
+                                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
                             }
                             if state.shutdown && state.jobs.is_empty() {
                                 return;
@@ -307,10 +357,12 @@ impl ThumbnailService {
                                 worker_id,
                             );
                             if let Ok(ref bytes) = res {
-                                ram.lock().unwrap().insert(job.key.clone(), bytes.clone());
+                                ram.lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(job.key.clone(), bytes.clone());
                             }
                             let callbacks = {
-                                let mut state = lock.lock().unwrap();
+                                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
                                 state.in_flight.remove(&job.key).unwrap_or_default()
                             };
                             for cb in callbacks {
@@ -339,12 +391,15 @@ impl ThumbnailService {
         hint_mtime: Option<u64>,
     ) -> Option<Vec<u8>> {
         let key = compute_cache_key(file_path, hint_size, hint_mtime).ok()?;
-        if let Some(bytes) = self.ram_cache.lock().unwrap().get(&key) {
+        if let Some(bytes) = self.ram_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Some(bytes);
         }
         let cache_path = self.cache_dir.join(format!("{key}.jpg"));
         if let Ok(bytes) = fs::read(&cache_path) {
-            self.ram_cache.lock().unwrap().insert(key, bytes.clone());
+            self.ram_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, bytes.clone());
             return Some(bytes);
         }
         None
@@ -368,14 +423,17 @@ impl ThumbnailService {
             }
         };
 
-        if let Some(bytes) = self.ram_cache.lock().unwrap().get(&key) {
+        if let Some(bytes) = self.ram_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             callback(Ok(bytes));
             return;
         }
 
         let cache_path = self.cache_dir.join(format!("{key}.jpg"));
         if let Ok(bytes) = fs::read(&cache_path) {
-            self.ram_cache.lock().unwrap().insert(key, bytes.clone());
+            self.ram_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, bytes.clone());
             callback(Ok(bytes));
             return;
         }
@@ -384,7 +442,7 @@ impl ThumbnailService {
         let (lock, cvar) = &*self.queue;
         let mut dropped_cbs: Vec<ThumbCallback> = Vec::new();
         {
-            let mut state = lock.lock().unwrap();
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(waiters) = state.in_flight.get_mut(&key) {
                 waiters.push(cb);
                 return;
@@ -412,7 +470,7 @@ impl ThumbnailService {
     }
 
     pub fn clear_cache(&self) -> Result<ClearCacheResult, String> {
-        self.ram_cache.lock().unwrap().clear();
+        self.ram_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let mut files_removed = 0usize;
         let mut bytes_freed = 0u64;
         if let Ok(entries) = fs::read_dir(&self.cache_dir) {
@@ -444,7 +502,7 @@ impl Drop for ThumbnailService {
     fn drop(&mut self) {
         {
             let (lock, cvar) = &*self.queue;
-            let mut state = lock.lock().unwrap();
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             state.shutdown = true;
             cvar.notify_all();
         }
@@ -486,6 +544,40 @@ mod tests {
         assert!(jpeg.starts_with(&[0xFF, 0xD8]));
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_disk_cache_pruning_evicts_oldest_files() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("gallery_pc_prune_{unique}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(dir.join(CACHE_VERSION_MARKER), CACHE_SCHEMA_VERSION).unwrap();
+        let f1 = dir.join("old.jpg");
+        let f2 = dir.join("mid.jpg");
+        let f3 = dir.join("new.jpg");
+        fs::write(&f1, vec![1u8; 60]).unwrap();
+        thread::sleep(std::time::Duration::from_millis(25));
+        fs::write(&f2, vec![2u8; 60]).unwrap();
+        thread::sleep(std::time::Duration::from_millis(25));
+        fs::write(&f3, vec![3u8; 60]).unwrap();
+
+        // Cap at 130 bytes (and 10 files): oldest 60-byte file must be evicted, keeping 120 bytes
+        prune_disk_cache_if_needed(&dir, 130, 10);
+        assert!(!f1.exists());
+        assert!(f2.exists());
+        assert!(f3.exists());
+        assert!(dir.join(CACHE_VERSION_MARKER).exists());
+
+        // Cap at 1 file: evicts mid.jpg, keeps only newest new.jpg
+        prune_disk_cache_if_needed(&dir, 10_000, 1);
+        assert!(!f2.exists());
+        assert!(f3.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -4,7 +4,21 @@ Mọi thay đổi đáng chú ý của **GalleryPC** được ghi nhận tại �
 
 ## [Unreleased]
 
-### Fixed
+## [1.6.1] - 2026-12-13
+
+### Fixed & Improved
+- **Sửa trọn bộ 8 mục kiểm toán toàn repo (`/ponytail-audit`)** ([drop_target.rs](src-tauri/src/win32/drop_target.rs), [thumbnails/mod.rs](src-tauri/src/thumbnails/mod.rs), [watcher/mod.rs](src-tauri/src/watcher/mod.rs), [db/mod.rs](src-tauri/src/db/mod.rs), [lib.rs](src-tauri/src/lib.rs), [tauri.conf.json](src-tauri/tauri.conf.json), [Cargo.toml](src-tauri/Cargo.toml), [default.json](src-tauri/capabilities/default.json), [package.json](package.json), [useExternalDragDrop.ts](src/hooks/useExternalDragDrop.ts), [LightboxVideoControls.tsx](src/features/lightbox/LightboxVideoControls.tsx), [App.tsx](src/App.tsx), [LightboxModal.tsx](src/features/lightbox/LightboxModal.tsx)):
+  - **Chống panic khi kéo HTML thẻ `<img` lỗi (`drop_target.rs`):** Dừng vòng lặp khi `tag_end >= html.len()` trước khi dịch chỉ số cắt chuỗi; bổ sung unit test chống panic.
+  - **Giới hạn cache thumbnail trên đĩa & khóa chống poison (`thumbnails/mod.rs`):** Tự dọn nền khi `thumb_cache` vượt `1 GB` hoặc `20.000` file (xóa file cũ nhất trước, giữ `.cache_version`) và chuyển `.lock()`/`cvar.wait()` sang `.unwrap_or_else(|e| e.into_inner())`; bổ sung unit test `prune_disk_cache_if_needed`.
+  - **Chống đói flush khi ghi lô ảnh lớn (`watcher/mod.rs`):** Ép quét cập nhật tối đa mỗi `2 giây` hoặc mỗi `2.000` sự kiện khi thư mục có luồng ghi liên tục.
+  - **Tối ưu truy vấn thư mục Yêu thích (`db/mod.rs`):** Thay quét toàn bảng `media_items` trong `list_favorite_folder_nodes` bằng B-tree range scan dùng `idx_media_parent_dir_key`.
+  - **Siết bảo mật & dọn 4 dependency thừa:** Gỡ bỏ `tauri-plugin-fs` và `tauri-plugin-opener` (0 chỗ gọi), bật CSP chặt trong `tauri.conf.json`, bỏ `Access-Control-Allow-Origin: *` và kiểm tra đuôi ảnh/video zero-stat trên `thumb://`.
+  - **Tách gọn module UI:** Tách `useExternalDragDrop` khỏi `App.tsx` và `LightboxVideoControls` khỏi `LightboxModal.tsx`.
+- **Sửa trọn bộ 6 mục từ đợt rà soát chất lượng (`/ponytail-review`)** ([file_ops/mod.rs](src-tauri/src/file_ops/mod.rs), [commands/mod.rs](src-tauri/src/commands/mod.rs), [lib.rs](src-tauri/src/lib.rs), [tauri.ts](src/lib/tauri.ts), [pathSelection.ts](src/lib/pathSelection.ts), [appStore.ts](src/stores/appStore.ts), [galleryStore.ts](src/stores/galleryStore.ts), [App.tsx](src/App.tsx), [ViewerApp.tsx](src/features/viewer/ViewerApp.tsx), [LightboxModal.tsx](src/features/lightbox/LightboxModal.tsx), [LightboxOverlays.tsx](src/features/lightbox/LightboxOverlays.tsx), [coreLogic.test.ts](tests/coreLogic.test.ts)):
+  - **Giữ nguyên dấu Yêu thích (❤️) & metadata khi di chuyển file/thư mục:** Bổ sung `copy_or_move_items_with_pairs` và tự gọi `db::update_path_after_rename` trong `clipboard_paste` (`Cut`) và `file_move_or_copy` (`Move`) trước khi quét lại.
+  - **Siết an toàn tải ảnh kéo-thả URL từ trình duyệt (`download_url_to_folder`):** Thêm giới hạn `--max-filesize 100 MB` và `--` trước URL cho `curl.exe`, kiểm tra magic bytes (thêm `.webm`/`.mov`), và từ chối lưu khi server trả về trang HTML/JSON lỗi thay vì tự đổi đuôi `.jpg`.
+  - **Dọn code thừa & chống tăng dần `navScrollPositions`:** Gỡ lệnh/state không còn dùng (`take_launch_file`/`takeLaunchFile`, `expandedFolders`, `selectRange`, `actions.deletePermanent`, nhánh chết `quickLookIndex`), gộp `onSelectStart`/`onContextMenu` một lần ở root `App()`, và tự dọn `navScrollPositions` khi đóng tab hoặc cắt lịch sử điều hướng.
+  - **Bổ sung bộ unit test frontend (`npm.cmd test` via `node --test`)** phủ `typeAhead.ts` và `pathSelection.ts` (không thêm dependency), đồng thời tách `ViewerApp` và `LightboxOverlays` để giảm kích thước `App.tsx` và `LightboxModal.tsx`.
 - **Sửa lỗi ghi đè `MinVersion` trong đóng gói MSIX Microsoft Store** ([build-msix.ps1](packaging/msix/build-msix.ps1), [Package.appxmanifest](packaging/msix/Package.appxmanifest)): Khôi phục `MinVersion="10.0.19041.0"` và thêm biên khoảng trắng `(?<=\s)` vào regex đồng bộ `Version` để không đụng vào `MinVersion`.
 
 ## [1.6.0] - 2026-12-13

@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { rewritePathPrefix } from "@/lib/pathSelection";
 
 export type ThemeMode = "dark" | "light";
 export type NavSection = "all" | "this_pc" | "videos" | "favorites" | "folder";
@@ -44,6 +45,12 @@ export interface NavHistoryEntry {
 
 export const navScrollPositions = new Map<number, number>();
 let navEntrySeq = 1;
+
+function pruneNavScrollPositions(entries: readonly NavHistoryEntry[]) {
+  for (const entry of entries) {
+    navScrollPositions.delete(entry.entryId);
+  }
+}
 
 export interface TabFilterState {
   searchQuery: string;
@@ -317,21 +324,6 @@ function axisForSortField(field: SortField, fallback: DateAxis): DateAxis {
   return fallback;
 }
 
-function rewritePathPrefix(
-  raw: string,
-  oldClean: string,
-  oldLower: string,
-  newClean: string,
-): string {
-  const trimmed = raw.replace(/[\\/]+$/, "");
-  const lower = trimmed.toLowerCase();
-  if (lower === oldLower) return newClean;
-  if (lower.startsWith(`${oldLower}\\`) || lower.startsWith(`${oldLower}/`)) {
-    return `${newClean}${trimmed.slice(oldClean.length)}`;
-  }
-  return raw;
-}
-
 function rewritePrefRecordByFolderKey<T>(
   record: Record<string, T>,
   oldClean: string,
@@ -445,10 +437,14 @@ export const useAppStore = create<AppStoreState>()(
               nextHistory = [currentEntry, nextEntry];
               nextIndex = 1;
             } else {
+              if (nextIndex + 1 < nextHistory.length) {
+                pruneNavScrollPositions(nextHistory.slice(nextIndex + 1));
+              }
               const trimmed = nextHistory.slice(0, nextIndex + 1);
               trimmed.push(nextEntry);
               if (trimmed.length > MAX_NAV_HISTORY) {
-                trimmed.shift();
+                const evicted = trimmed.shift();
+                if (evicted) navScrollPositions.delete(evicted.entryId);
               }
               nextHistory = trimmed;
               nextIndex = trimmed.length - 1;
@@ -640,6 +636,9 @@ export const useAppStore = create<AppStoreState>()(
             ) {
               return state;
             }
+            if (only) {
+              pruneNavScrollPositions(only.navHistory);
+            }
             const fresh = createTab("this_pc");
             const saved =
               state.folderSortPrefs[getViewSortKey("this_pc", null)] ??
@@ -659,6 +658,10 @@ export const useAppStore = create<AppStoreState>()(
               dateAxis: saved.dateAxis,
               groupGranularity: saved.groupGranularity,
             };
+          }
+          const closingTab = state.tabs[idx];
+          if (closingTab) {
+            pruneNavScrollPositions(closingTab.navHistory);
           }
           const nextTabs = state.tabs.filter((t) => t.id !== tabId);
           if (state.activeTabId !== tabId) {
@@ -688,6 +691,9 @@ export const useAppStore = create<AppStoreState>()(
         set((state) => {
           const target = state.tabs.find((t) => t.id === tabId);
           if (!target || state.tabs.length <= 1) return state;
+          for (const t of state.tabs) {
+            if (t.id !== tabId) pruneNavScrollPositions(t.navHistory);
+          }
           const saved =
             state.folderSortPrefs[
               getViewSortKey(target.nav, target.folderPath)
@@ -711,6 +717,9 @@ export const useAppStore = create<AppStoreState>()(
         set((state) => {
           const idx = state.tabs.findIndex((t) => t.id === tabId);
           if (idx < 0 || idx >= state.tabs.length - 1) return state;
+          for (const t of state.tabs.slice(idx + 1)) {
+            pruneNavScrollPositions(t.navHistory);
+          }
           const nextTabs = state.tabs.slice(0, idx + 1);
           const activeStillOpen = nextTabs.some((t) => t.id === state.activeTabId);
           if (activeStillOpen) {

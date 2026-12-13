@@ -268,12 +268,22 @@ pub async fn clipboard_paste(
             return Err("Clipboard does not contain files".to_string());
         }
 
-        let pasted_paths = file_ops::copy_or_move_items_with_resolutions(
+        let moved_pairs = file_ops::copy_or_move_items_with_pairs(
             &src_paths,
             Path::new(&target_dir),
             is_cut,
             resolutions.as_ref(),
         )?;
+        if is_cut && !moved_pairs.is_empty() {
+            if let Ok(mut conn) = db::open_connection(&db_path) {
+                for (src, dst) in &moved_pairs {
+                    if !src.eq_ignore_ascii_case(dst) {
+                        let _ = db::update_path_after_rename(&mut conn, src, dst);
+                    }
+                }
+            }
+        }
+        let pasted_paths: Vec<String> = moved_pairs.into_iter().map(|(_, dst)| dst).collect();
         if is_cut && !pasted_paths.is_empty() {
             // Clear Cut effect by replacing clipboard with Copy of pasted files
             let _ = win32::clipboard_set_files(&pasted_paths, false);
@@ -387,12 +397,22 @@ pub async fn file_move_or_copy(
     let db_path = state.db_path.clone();
     let app_clone = app.clone();
     let moved = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<String>, String> {
-        let moved = file_ops::copy_or_move_items_with_resolutions(
+        let moved_pairs = file_ops::copy_or_move_items_with_pairs(
             &source_paths,
             Path::new(&target_dir),
             is_move,
             resolutions.as_ref(),
         )?;
+        if is_move && !moved_pairs.is_empty() {
+            if let Ok(mut conn) = db::open_connection(&db_path) {
+                for (src, dst) in &moved_pairs {
+                    if !src.eq_ignore_ascii_case(dst) {
+                        let _ = db::update_path_after_rename(&mut conn, src, dst);
+                    }
+                }
+            }
+        }
+        let moved: Vec<String> = moved_pairs.into_iter().map(|(_, dst)| dst).collect();
         let mut affected = source_paths;
         affected.push(target_dir);
         rescan_affected_roots_by_path(&db_path, &app_clone, &affected)?;
@@ -459,17 +479,6 @@ pub async fn win_start_file_drag(
     }
 
     Ok(effect)
-}
-
-#[tauri::command]
-pub fn take_launch_file(state: State<'_, AppState>) -> Option<String> {
-    state.launch_target.lock().ok().and_then(|mut guard| {
-        if guard.as_ref().is_some_and(|t| t.kind == "file") {
-            guard.take().map(|t| t.path)
-        } else {
-            None
-        }
-    })
 }
 
 #[tauri::command]

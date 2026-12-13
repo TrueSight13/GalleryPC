@@ -130,7 +130,6 @@ export const vi = {
     moveTo: "Di chuyển tới thư mục...",
     newFolder: "Tạo thư mục mới (Ctrl+Shift+N)",
     deleteRecycle: "Xóa vào Thùng rác (Delete)",
-    deletePermanent: "Xóa vĩnh viễn (Shift+Delete)",
     revealExplorer: "Mở trong File Explorer",
     openDefaultApp: "Mở bằng ứng dụng mặc định",
     setAsWallpaper: "Đặt làm hình nền (Wallpaper)",

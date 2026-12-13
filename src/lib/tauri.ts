@@ -303,11 +303,6 @@ export interface LaunchTarget {
   path: string;
 }
 
-export async function takeLaunchFile(): Promise<string | null> {
-  if (!isTauriEnv()) return null;
-  return invoke<string | null>("take_launch_file");
-}
-
 export async function takeLaunchTarget(): Promise<LaunchTarget | null> {
   if (!isTauriEnv()) return null;
   return invoke<LaunchTarget | null>("take_launch_target");

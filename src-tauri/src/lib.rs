@@ -239,8 +239,7 @@ pub fn enqueue_viewer_files(app: &AppHandle, incoming: Vec<String>) {
 fn build_thumb_response(status: u16, content_type: &str, body: Vec<u8>) -> tauri::http::Response<Vec<u8>> {
     let mut builder = tauri::http::Response::builder()
         .status(status)
-        .header("Content-Type", content_type)
-        .header("Access-Control-Allow-Origin", "*");
+        .header("Content-Type", content_type);
     if status == 200 {
         builder = builder.header("Cache-Control", "public, max-age=31536000, immutable");
     } else {
@@ -294,13 +293,24 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
-        .plugin(tauri_plugin_opener::init())
         .register_asynchronous_uri_scheme_protocol("thumb", |ctx, request, responder| {
             let raw_path = request.uri().path();
             let trimmed = raw_path.trim_start_matches('/');
             let decoded = percent_decode_str(trimmed).decode_utf8_lossy().into_owned();
             let file_path = PathBuf::from(decoded);
+            let is_media_ext = file_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .and_then(|ext| scanner::classify_media_ext(&ext.to_lowercase()))
+                .is_some();
+            if !is_media_ext {
+                responder.respond(build_thumb_response(
+                    403,
+                    "text/plain",
+                    b"Unsupported media type".to_vec(),
+                ));
+                return;
+            }
             let (hint_size, hint_mtime) = parse_thumb_hints(request.uri().query());
 
             let state = ctx.app_handle().state::<AppState>();
@@ -408,7 +418,6 @@ pub fn run() {
             commands::win_set_wallpaper,
             commands::win_print_file,
             commands::win_start_file_drag,
-            commands::take_launch_file,
             commands::take_launch_target,
             commands::get_viewer_files,
             commands::list_sibling_media,

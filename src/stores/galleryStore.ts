@@ -1,5 +1,6 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { create } from "zustand";
+import { computeRangeSelection } from "@/lib/pathSelection";
 import {
   addWatchedFolders,
   type ArchiveItem,
@@ -111,7 +112,6 @@ interface GalleryState {
   appVersion: string;
   folders: WatchedFolder[];
   folderChildren: Record<string, SubfolderNode[]>;
-  expandedFolders: Record<string, boolean>;
   items: MediaItem[];
   subfolders: SubfolderNode[];
   archives: ArchiveItem[];
@@ -178,7 +178,6 @@ interface GalleryState {
 
   selectSingle: (path: string, index: number) => void;
   toggleSelect: (path: string, index: number) => void;
-  selectRange: (index: number) => void;
   selectRangeToPath: (
     targetPath: string,
     additive?: boolean,
@@ -253,7 +252,6 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
   appVersion: "1.1.0",
   folders: [],
   folderChildren: {},
-  expandedFolders: {},
   items: [],
   subfolders: [],
   archives: [],
@@ -470,15 +468,11 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
     const isOpen = !!app.sidebarExpandedFolders[folderPath];
     if (isOpen) {
       app.setSidebarFolderExpanded(folderPath, false);
-      set((s) => ({
-        expandedFolders: { ...s.expandedFolders, [folderPath]: false },
-      }));
       return;
     }
     const children = await listFolderChildren(folderPath);
     app.setSidebarFolderExpanded(folderPath, true);
     set((s) => ({
-      expandedFolders: { ...s.expandedFolders, [folderPath]: true },
       folderChildren: { ...s.folderChildren, [folderPath]: children },
     }));
   },
@@ -512,12 +506,11 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
       }
     }
     useAppStore.getState().setSidebarExpandedFolders(nextExpanded);
-    set({ folderChildren: nextChildren, expandedFolders: nextExpanded });
+    set({ folderChildren: nextChildren });
   },
 
   collapseAllThisPcFolders: () => {
     useAppStore.getState().setSidebarExpandedFolders({});
-    set({ expandedFolders: {} });
   },
 
   addFolders: async (paths) => {
@@ -697,13 +690,6 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
     });
   },
 
-  selectRange: (index) => {
-    const { items } = get();
-    if (items[index]) {
-      get().selectRangeToPath(items[index].path);
-    }
-  },
-
   selectRangeToPath: (targetPath, additive = false, customOrder) => {
     const { archives, subfolders, items, anchorPath, selectedPaths } = get();
     let ordered: string[];
@@ -718,21 +704,15 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
       for (let i = 0; i < items.length; i++) ordered[pos++] = items[i].path;
     }
 
-    const endIdx = ordered.indexOf(targetPath);
-    if (endIdx < 0) return;
-    const startIdx = anchorPath ? ordered.indexOf(anchorPath) : endIdx;
-    const resolvedStart = startIdx >= 0 ? startIdx : endIdx;
-    const low = Math.min(resolvedStart, endIdx);
-    const high = Math.max(resolvedStart, endIdx);
-    const next = additive ? new Set<string>(selectedPaths) : new Set<string>();
-    for (let i = low; i <= high; i++) {
-      next.add(ordered[i]);
-    }
-    set({
-      selectedPaths: next,
-      anchorPath: ordered[resolvedStart],
-      focusPath: targetPath,
-    });
+    const res = computeRangeSelection(
+      ordered,
+      anchorPath,
+      targetPath,
+      selectedPaths,
+      additive,
+    );
+    if (!res) return;
+    set(res);
   },
 
   toggleGroupSelection: (paths) => {

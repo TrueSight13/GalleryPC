@@ -262,6 +262,16 @@ pub fn copy_or_move_items_with_resolutions(
     is_move: bool,
     resolutions: Option<&HashMap<String, String>>,
 ) -> Result<Vec<String>, String> {
+    copy_or_move_items_with_pairs(source_paths, target_dir, is_move, resolutions)
+        .map(|pairs| pairs.into_iter().map(|(_, dst)| dst).collect())
+}
+
+pub fn copy_or_move_items_with_pairs(
+    source_paths: &[String],
+    target_dir: &Path,
+    is_move: bool,
+    resolutions: Option<&HashMap<String, String>>,
+) -> Result<Vec<(String, String)>, String> {
     if !target_dir.exists() || !target_dir.is_dir() {
         return Err("Destination folder does not exist".to_string());
     }
@@ -283,7 +293,8 @@ pub fn copy_or_move_items_with_resolutions(
                     .to_string_lossy()
                     .eq_ignore_ascii_case(&target_dir.to_string_lossy())
                 {
-                    results.push(src.to_string_lossy().into_owned());
+                    let same = src.to_string_lossy().into_owned();
+                    results.push((raw.clone(), same));
                     continue;
                 }
             }
@@ -376,7 +387,7 @@ pub fn copy_or_move_items_with_resolutions(
                 fs::remove_file(&bak)
             };
         }
-        results.push(dest.to_string_lossy().into_owned());
+        results.push((raw.clone(), dest.to_string_lossy().into_owned()));
     }
     Ok(results)
 }
@@ -487,9 +498,41 @@ fn guess_ext_from_magic(bytes: &[u8]) -> Option<&'static str> {
         if brand == b"heic" || brand == b"heix" || brand == b"mif1" {
             return Some("heic");
         }
+        if brand == b"qt  " {
+            return Some("mov");
+        }
         return Some("mp4");
     }
+    if bytes.len() >= 4 && bytes[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        return Some("webm");
+    }
     None
+}
+
+const MAX_URL_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024; // 100 MB
+
+fn resolve_downloaded_media_filename(base_name: &str, magic: &[u8]) -> Result<String, String> {
+    let Some(guessed_ext) = guess_ext_from_magic(magic) else {
+        return Err("Downloaded URL did not return a supported image or video".to_string());
+    };
+
+    if let Some(ext) = Path::new(base_name).extension().and_then(|e| e.to_str()) {
+        let ext_l = ext.to_lowercase();
+        let known = matches!(
+            ext_l.as_str(),
+            "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "avif" | "heic" | "mp4" | "webm" | "mov"
+        );
+        if known {
+            return Ok(base_name.to_string());
+        }
+        let stem = Path::new(base_name)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "web_image".to_string());
+        return Ok(format!("{stem}.{guessed_ext}"));
+    }
+
+    Ok(format!("{base_name}.{guessed_ext}"))
 }
 
 pub fn save_bytes_to_folder(
@@ -542,16 +585,20 @@ pub fn download_url_to_folder(target_dir: &Path, url: &str) -> Result<String, St
     );
     let tmp_path = target_dir.join(&tmp_name);
 
+    let max_filesize_arg = MAX_URL_DOWNLOAD_BYTES.to_string();
     let mut cmd = std::process::Command::new("curl.exe");
     cmd.args([
         "-fsSL",
         "--max-time",
         "20",
+        "--max-filesize",
+        &max_filesize_arg,
         "-A",
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         "-o",
     ])
     .arg(&tmp_path)
+    .arg("--")
     .arg(trimmed_url);
 
     #[cfg(windows)]
@@ -573,31 +620,22 @@ pub fn download_url_to_folder(target_dir: &Path, url: &str) -> Result<String, St
         let _ = fs::remove_file(&tmp_path);
         return Err("Downloaded file is empty".to_string());
     }
+    if meta.len() > MAX_URL_DOWNLOAD_BYTES {
+        let _ = fs::remove_file(&tmp_path);
+        return Err("Downloaded file exceeds 100 MB limit".to_string());
+    }
 
     let mut magic = [0u8; 16];
     let magic_len = fs::File::open(&tmp_path)
         .ok()
         .and_then(|mut f| std::io::Read::read(&mut f, &mut magic).ok())
         .unwrap_or(0);
-    let guessed_ext = guess_ext_from_magic(&magic[..magic_len]);
-
-    let final_name = if let Some(ext) = Path::new(&base_name).extension().and_then(|e| e.to_str()) {
-        let ext_l = ext.to_lowercase();
-        let known = matches!(
-            ext_l.as_str(),
-            "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "avif" | "heic" | "mp4" | "webm" | "mov"
-        );
-        if known {
-            base_name
-        } else {
-            let stem = Path::new(&base_name)
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "web_image".to_string());
-            format!("{stem}.{}", guessed_ext.unwrap_or("jpg"))
+    let final_name = match resolve_downloaded_media_filename(&base_name, &magic[..magic_len]) {
+        Ok(name) => name,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
         }
-    } else {
-        format!("{base_name}.{}", guessed_ext.unwrap_or("jpg"))
     };
 
     let dest = unique_dest_path(target_dir, &final_name);
@@ -763,6 +801,58 @@ mod tests {
         fs::write(&bad_zip, b"not-a-valid-archive").unwrap();
         assert!(extract_archives(&[bad_zip.to_string_lossy().into_owned()], true).is_err());
         assert!(!root.join("broken_pack").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_move_pairs_and_downloaded_media_validation() {
+        let root = make_temp_dir("move_pairs");
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let a_src = src_dir.join("sunset.jpg");
+        let b_src = src_dir.join("skipme.jpg");
+        fs::write(&a_src, b"a").unwrap();
+        fs::write(&b_src, b"b").unwrap();
+        fs::write(dst_dir.join("skipme.jpg"), b"existing").unwrap();
+
+        let mut res_map = HashMap::new();
+        res_map.insert(
+            crate::db::normalize_path(&b_src).to_lowercase(),
+            "skip".to_string(),
+        );
+        let pairs = copy_or_move_items_with_pairs(
+            &[
+                a_src.to_string_lossy().into_owned(),
+                b_src.to_string_lossy().into_owned(),
+            ],
+            &dst_dir,
+            true,
+            Some(&res_map),
+        )
+        .unwrap();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].0, a_src.to_string_lossy());
+        assert_eq!(pairs[0].1, dst_dir.join("sunset.jpg").to_string_lossy());
+
+        // HTML payload must be rejected even if URL ended with .jpg
+        assert!(resolve_downloaded_media_filename("photo.jpg", b"<!DOCTYPE html><html>").is_err());
+        assert!(resolve_downloaded_media_filename("web_image", b"{\"error\":403}").is_err());
+        // Valid PNG magic without extension gets .png
+        let png_magic = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        assert_eq!(
+            resolve_downloaded_media_filename("web_image", &png_magic).unwrap(),
+            "web_image.png"
+        );
+        // Valid WebM magic
+        let webm_magic = [0x1A, 0x45, 0xDF, 0xA3, 0x01, 0x00, 0x00, 0x00];
+        assert_eq!(
+            resolve_downloaded_media_filename("clip", &webm_magic).unwrap(),
+            "clip.webm"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

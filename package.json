@@ -1,11 +1,12 @@
 {
   "name": "gallery-pc",
   "private": true,
-  "version": "1.6.0",
+  "version": "1.6.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "test": "node --test tests/coreLogic.test.ts",
     "preview": "vite preview",
     "tauri": "tauri"
   },
@@ -13,8 +14,6 @@
     "@tanstack/react-virtual": "^3.13.6",
     "@tauri-apps/api": "^2.4.0",
     "@tauri-apps/plugin-dialog": "^2.2.1",
-    "@tauri-apps/plugin-fs": "^2.2.1",
-    "@tauri-apps/plugin-opener": "^2.2.6",
     "lucide-react": "^0.487.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
