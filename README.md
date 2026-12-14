@@ -31,25 +31,54 @@ Trình quản lý và duyệt ảnh/video hiệu năng cao dành cho **Windows 1
 - [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (Desktop development with C++)
 - WebView2 Runtime (đã tích hợp sẵn trên Windows 11)
 
-### Cài đặt & Chạy từ mã nguồn
+### Cài đặt & Chạy từ mã nguồn (Windows PowerShell)
 
+**Bước 1 — Tải mã nguồn**
+
+- Bấm nút **Code → Download ZIP** trên GitHub rồi giải nén ra một thư mục (ví dụ `D:\GalleryPC`), hoặc chạy:
+  ```powershell
+  git clone https://github.com/TrueSight13/GalleryPC.git
+  ```
+
+**Bước 2 — Cài thư viện (chỉ làm 1 lần đầu)**
+
+- Mở thư mục vừa giải nén → chuột phải vào khoảng trống → chọn **Open in Terminal** (Windows PowerShell) và chạy:
+  ```powershell
+  npm.cmd install
+  ```
+
+**Bước 3 — Chọn cách chạy hoặc đóng gói `.exe`**
+
+*Cách A — Tự đóng gói file `.exe` & bộ cài đặt (khuyên dùng để dùng lâu dài, lần đầu mất khoảng 2–5 phút):*
 ```powershell
-# Cài đặt thư viện frontend
-npm.cmd install
-
-# Chạy ứng dụng ở chế độ phát triển (Vite + Tauri)
-npx.cmd tauri dev
-
-# Kiểm tra TypeScript & build frontend
-npm.cmd run build
-
-# Kiểm tra & chạy unit test Rust backend
-cargo check --manifest-path src-tauri/Cargo.toml
-cargo test --manifest-path src-tauri/Cargo.toml
-
-# Đóng gói bộ cài đặt (.exe / .msi)
 npx.cmd tauri build
 ```
+
+*Cách B — Chạy thử ngay ở chế độ phát triển (tự mở cửa sổ app):*
+```powershell
+npx.cmd tauri dev
+```
+
+*(Tùy chọn — dành cho kiểm tra code & chạy test):*
+```powershell
+npm.cmd run build
+npm.cmd test
+cargo check --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path src-tauri/Cargo.toml
+```
+
+**Bước 4 — Mở thư mục chứa file cài đặt sau khi đóng gói (`npx.cmd tauri build`)**
+
+Chạy lệnh sau để mở thẳng thư mục đầu ra trong File Explorer:
+```powershell
+explorer.exe .\src-tauri\target\release
+```
+
+Bên trong thư mục `src-tauri\target\release\` sẽ có:
+
+- **File chạy thẳng (portable, không cần cài):** `src-tauri\target\release\gallery-pc.exe`
+- **Bộ cài đặt NSIS (`.exe`):** `src-tauri\target\release\bundle\nsis\GalleryPC_<version>_x64-setup.exe`
+- **Bộ cài đặt Windows Installer (`.msi`):** `src-tauri\target\release\bundle\msi\GalleryPC_<version>_x64_en-US.msi`
 
 ### Giấy phép
 
@@ -84,25 +113,54 @@ GalleryPC combines a clean, responsive media timeline and immersive lightbox vie
 - [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (Desktop development with C++)
 - WebView2 Runtime (pre-installed on Windows 11)
 
-### Development
+### Build & Run from Source (Windows PowerShell)
 
+**Step 1 — Download the source code**
+
+- Click **Code → Download ZIP** on GitHub and extract it to a folder (e.g., `D:\GalleryPC`), or run:
+  ```powershell
+  git clone https://github.com/TrueSight13/GalleryPC.git
+  ```
+
+**Step 2 — Install dependencies (first time only)**
+
+- Open the extracted folder → right-click an empty area → choose **Open in Terminal** (Windows PowerShell) and run:
+  ```powershell
+  npm.cmd install
+  ```
+
+**Step 3 — Choose how to build or run**
+
+*Option A — Build production `.exe` and installers (recommended for regular use; first build takes ~2–5 minutes):*
 ```powershell
-# Install frontend dependencies
-npm.cmd install
-
-# Run in development mode (Vite + Tauri)
-npx.cmd tauri dev
-
-# Type-check and build frontend
-npm.cmd run build
-
-# Check and test Rust backend
-cargo check --manifest-path src-tauri/Cargo.toml
-cargo test --manifest-path src-tauri/Cargo.toml
-
-# Build production installer (.exe / .msi)
 npx.cmd tauri build
 ```
+
+*Option B — Run immediately in development mode (launches the app window):*
+```powershell
+npx.cmd tauri dev
+```
+
+*(Optional — code verification & unit tests):*
+```powershell
+npm.cmd run build
+npm.cmd test
+cargo check --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path src-tauri/Cargo.toml
+```
+
+**Step 4 — Open the output folder (after `npx.cmd tauri build`)**
+
+Run this command to open the release folder directly in File Explorer:
+```powershell
+explorer.exe .\src-tauri\target\release
+```
+
+Inside `src-tauri\target\release\`, you will find:
+
+- **Standalone portable executable (`.exe`):** `src-tauri\target\release\gallery-pc.exe`
+- **NSIS installer (`.exe`):** `src-tauri\target\release\bundle\nsis\GalleryPC_<version>_x64-setup.exe`
+- **Windows Installer (`.msi`):** `src-tauri\target\release\bundle\msi\GalleryPC_<version>_x64_en-US.msi`
 
 ### License
 

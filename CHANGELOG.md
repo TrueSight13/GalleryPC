@@ -4,6 +4,9 @@ Mọi thay đổi đáng chú ý của **GalleryPC** được ghi nhận tại �
 
 ## [Unreleased]
 
+### Documentation
+- **Cập nhật hướng dẫn chạy & tự đóng gói trong `README.md` (song ngữ VI/EN):** Đổi toàn bộ lệnh sang `npm.cmd` / `npx.cmd` tương thích Windows PowerShell, trình bày từng bước (Bước 1–4), tách riêng khung Copy cho `npx.cmd tauri build` vs `npx.cmd tauri dev`, và thêm lệnh mở thẳng thư mục xuất file `.exe` / bộ cài (`explorer.exe .\src-tauri\target\release`).
+
 ## [1.6.1] - 2026-12-13
 
 ### Fixed & Improved
