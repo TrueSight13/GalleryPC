@@ -12,6 +12,9 @@ interface LightboxVideoControlsProps {
   volumeHud: number | null;
   speed: number;
   loop: boolean;
+  overlay?: boolean;
+  overlayVisible?: boolean;
+  onHoverChange?: (hovered: boolean) => void;
   onFocusVideo: () => void;
   onTogglePlayPause: () => void;
   onBeginScrub: () => void;
@@ -32,6 +35,9 @@ export function LightboxVideoControls({
   volumeHud,
   speed,
   loop,
+  overlay = false,
+  overlayVisible = true,
+  onHoverChange,
   onFocusVideo,
   onTogglePlayPause,
   onBeginScrub,
@@ -62,10 +68,22 @@ export function LightboxVideoControls({
       <div
         data-video-controls="true"
         onMouseDown={onFocusVideo}
-        className={`mt-3 flex w-full max-w-2xl items-center gap-3 rounded-full border bg-white/90 px-4 py-1.5 text-neutral-800 shadow-md backdrop-blur transition dark:bg-[#2D2D2D]/90 dark:text-neutral-100 ${
+        onMouseEnter={() => onHoverChange?.(true)}
+        onMouseLeave={() => onHoverChange?.(false)}
+        className={`flex items-center gap-3 rounded-full border px-4 py-1.5 shadow-md backdrop-blur transition-all duration-200 ${
+          overlay
+            ? `absolute bottom-5 left-1/2 z-30 w-[calc(100%-3rem)] max-w-2xl -translate-x-1/2 bg-black/70 text-white ${
+                overlayVisible
+                  ? "translate-y-0 opacity-100"
+                  : "pointer-events-none translate-y-2 opacity-0"
+              }`
+            : "mt-3 w-full max-w-2xl bg-white/90 text-neutral-800 dark:bg-[#2D2D2D]/90 dark:text-neutral-100"
+        } ${
           videoFocused
             ? "border-[#0072DE]/60 ring-1 ring-[#0072DE]/40"
-            : "border-black/[0.06] dark:border-white/10"
+            : overlay
+              ? "border-white/15"
+              : "border-black/[0.06] dark:border-white/10"
         }`}
       >
         <button

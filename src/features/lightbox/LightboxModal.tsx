@@ -98,6 +98,7 @@ export function LightboxModal() {
     panY: 0,
   });
   const clickTimerRef = useRef<number | null>(null);
+  const videoClickTimerRef = useRef<number | null>(null);
 
   const [rotation, setRotation] = useState(0);
   const [chromeVisible, setChromeVisible] = useState(true);
@@ -108,6 +109,8 @@ export function LightboxModal() {
     null,
   );
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [fsControlsVisible, setFsControlsVisible] = useState(true);
+  const [fsHoveringControls, setFsHoveringControls] = useState(false);
   const [videoFocused, setVideoFocused] = useState(false);
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState("");
@@ -204,6 +207,10 @@ export function LightboxModal() {
     scrubbingRef.current = false;
     pendingSeekRef.current = null;
     keySeekMutedRef.current = false;
+    if (videoClickTimerRef.current) {
+      window.clearTimeout(videoClickTimerRef.current);
+      videoClickTimerRef.current = null;
+    }
     setPlaying(true);
     setCurrentTime(0);
     setDuration(0);
@@ -252,6 +259,58 @@ export function LightboxModal() {
       // Ignore fullscreen denial
     }
   };
+
+  const isVideoFs = Boolean(item?.mediaType === "video" && isFullscreen);
+  const fsKeepOpen =
+    !playing ||
+    fsHoveringControls ||
+    moreMenuOpen ||
+    ctxMenu !== null ||
+    editingName ||
+    showInfo ||
+    showFilmstrip ||
+    trimOpen;
+
+  // Auto-hide video fullscreen cinema controls + cursor after 2.5s of inactivity
+  useEffect(() => {
+    if (!isVideoFs) {
+      setFsControlsVisible(true);
+      setFsHoveringControls(false);
+      return;
+    }
+    if (fsKeepOpen) {
+      setFsControlsVisible(true);
+      return;
+    }
+    let timerId: number | null = null;
+    const arm = () => {
+      if (timerId !== null) window.clearTimeout(timerId);
+      setFsControlsVisible(true);
+      timerId = window.setTimeout(() => {
+        if (!scrubbingRef.current) {
+          setFsControlsVisible(false);
+        }
+      }, 2500);
+    };
+    arm();
+    window.addEventListener("mousemove", arm);
+    window.addEventListener("pointerdown", arm);
+    window.addEventListener("keydown", arm);
+    return () => {
+      if (timerId !== null) window.clearTimeout(timerId);
+      window.removeEventListener("mousemove", arm);
+      window.removeEventListener("pointerdown", arm);
+      window.removeEventListener("keydown", arm);
+    };
+  }, [isVideoFs, fsKeepOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (videoClickTimerRef.current) {
+        window.clearTimeout(videoClickTimerRef.current);
+      }
+    };
+  }, []);
 
   // Preload adjacent full-resolution images for instant arrow-key navigation
   useEffect(() => {
@@ -352,6 +411,8 @@ export function LightboxModal() {
         if (ctxMenu || moreMenuOpen) {
           setCtxMenu(null);
           setMoreMenuOpen(false);
+        } else if (isFullscreen) {
+          void toggleFullscreen();
         } else {
           setLightboxIndex(null);
         }
@@ -429,7 +490,11 @@ export function LightboxModal() {
         if (!vid) return;
         if (vid.paused) {
           void vid.play();
-          setPlaying(true);
+          if (videoClickTimerRef.current) {
+      window.clearTimeout(videoClickTimerRef.current);
+      videoClickTimerRef.current = null;
+    }
+    setPlaying(true);
         } else {
           vid.pause();
           setPlaying(false);
@@ -470,6 +535,7 @@ export function LightboxModal() {
     videoFocused,
     duration,
     muted,
+    isFullscreen,
     ctxMenu,
     moreMenuOpen,
     trimOpen,
@@ -754,7 +820,11 @@ export function LightboxModal() {
     if (!vid) return;
     if (vid.paused) {
       void vid.play();
-      setPlaying(true);
+      if (videoClickTimerRef.current) {
+      window.clearTimeout(videoClickTimerRef.current);
+      videoClickTimerRef.current = null;
+    }
+    setPlaying(true);
     } else {
       vid.pause();
       setPlaying(false);
@@ -830,12 +900,30 @@ export function LightboxModal() {
   const menuWidth = 228;
   const menuHeight = 360;
 
+  const showTopBar = isVideoFs ? fsControlsVisible : chromeVisible;
+
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-[#F7F7F8] text-neutral-900 select-none dark:bg-[#202020] dark:text-neutral-100">
+    <div
+      className={`fixed inset-0 z-50 flex flex-col select-none ${
+        isVideoFs
+          ? `dark bg-black text-white ${!fsControlsVisible ? "cursor-none" : ""}`
+          : "bg-[#F7F7F8] text-neutral-900 dark:bg-[#202020] dark:text-neutral-100"
+      }`}
+    >
       {/* Top Overlay Header Bar (hides on 1-click for immersive view) */}
       <div
-        className={`absolute inset-x-0 top-0 z-30 flex h-13 items-center justify-between bg-[#F7F7F8]/92 px-3 backdrop-blur-md transition-all duration-200 dark:bg-[#202020]/90 ${
-          chromeVisible
+        onMouseEnter={() => {
+          if (isVideoFs) setFsHoveringControls(true);
+        }}
+        onMouseLeave={() => {
+          if (isVideoFs) setFsHoveringControls(false);
+        }}
+        className={`absolute inset-x-0 top-0 z-30 flex h-13 items-center justify-between px-3 transition-all duration-200 ${
+          isVideoFs
+            ? "bg-gradient-to-b from-black/80 via-black/45 to-transparent"
+            : "bg-[#F7F7F8]/92 backdrop-blur-md dark:bg-[#202020]/90"
+        } ${
+          showTopBar
             ? "translate-y-0 opacity-100"
             : "pointer-events-none -translate-y-full opacity-0"
         }`}
@@ -1113,7 +1201,9 @@ export function LightboxModal() {
               ? dragging
                 ? "cursor-grabbing"
                 : "cursor-grab"
-              : "cursor-default"
+              : isVideoFs && !fsControlsVisible
+                ? "cursor-none"
+                : "cursor-default"
           }`}
         >
           {/* Floating Circular Prev / Next Buttons */}
@@ -1125,7 +1215,9 @@ export function LightboxModal() {
                 e.stopPropagation();
                 setLightboxIndex(lightboxIndex - 1);
               }}
-              className="absolute left-4 z-20 flex h-10 w-10 items-center justify-center rounded-full bg-black/35 text-white backdrop-blur-sm transition hover:bg-black/55"
+              className={`absolute left-4 z-20 flex h-10 w-10 items-center justify-center rounded-full bg-black/35 text-white backdrop-blur-sm transition hover:bg-black/55 ${
+                isVideoFs && !fsControlsVisible ? "pointer-events-none opacity-0" : ""
+              }`}
             >
               <ChevronLeft className="h-5 w-5" />
             </button>
@@ -1138,7 +1230,9 @@ export function LightboxModal() {
                 e.stopPropagation();
                 setLightboxIndex(lightboxIndex + 1);
               }}
-              className="absolute right-4 z-20 flex h-10 w-10 items-center justify-center rounded-full bg-black/35 text-white backdrop-blur-sm transition hover:bg-black/55"
+              className={`absolute right-4 z-20 flex h-10 w-10 items-center justify-center rounded-full bg-black/35 text-white backdrop-blur-sm transition hover:bg-black/55 ${
+                isVideoFs && !fsControlsVisible ? "pointer-events-none opacity-0" : ""
+              }`}
             >
               <ChevronRight className="h-5 w-5" />
             </button>
@@ -1170,7 +1264,15 @@ export function LightboxModal() {
               </button>
             </div>
           ) : isVideo ? (
-            <div className="flex h-full w-full flex-col items-center justify-center px-6 pb-4 pt-14">
+            <div
+              className={
+                isVideoFs
+                  ? "relative flex h-full w-full items-center justify-center p-0"
+                  : `flex h-full w-full flex-col items-center justify-center px-6 pb-4 ${
+                      chromeVisible ? "pt-14" : "pt-4"
+                    }`
+              }
+            >
               {!trimOpen && (
                 <video
                   ref={videoRef}
@@ -1182,7 +1284,22 @@ export function LightboxModal() {
                   onClick={(e) => {
                     e.stopPropagation();
                     setVideoFocused(true);
-                    togglePlayPause();
+                    // Wait briefly so double-click toggles fullscreen without toggling play/pause twice
+                    if (videoClickTimerRef.current) {
+                      window.clearTimeout(videoClickTimerRef.current);
+                    }
+                    videoClickTimerRef.current = window.setTimeout(() => {
+                      videoClickTimerRef.current = null;
+                      togglePlayPause();
+                    }, 200);
+                  }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    if (videoClickTimerRef.current) {
+                      window.clearTimeout(videoClickTimerRef.current);
+                      videoClickTimerRef.current = null;
+                    }
+                    void toggleFullscreen();
                   }}
                   onPlay={() => setPlaying(true)}
                   onPause={() => setPlaying(false)}
@@ -1208,7 +1325,13 @@ export function LightboxModal() {
                   onError={() => {
                     if (!trimOpen) setPreviewError(true);
                   }}
-                  className="max-h-[calc(100%-64px)] max-w-full cursor-pointer rounded-lg object-contain shadow-sm"
+                  className={
+                    isVideoFs
+                      ? `h-full w-full object-contain ${
+                          fsControlsVisible ? "cursor-pointer" : "cursor-none"
+                        }`
+                      : "min-h-0 w-full flex-1 cursor-pointer object-contain"
+                  }
                 />
               )}
 
@@ -1222,6 +1345,9 @@ export function LightboxModal() {
                 volumeHud={volumeHud}
                 speed={SPEEDS[speedIdx]}
                 loop={loop}
+                overlay={isVideoFs}
+                overlayVisible={fsControlsVisible}
+                onHoverChange={setFsHoveringControls}
                 onFocusVideo={() => setVideoFocused(true)}
                 onTogglePlayPause={togglePlayPause}
                 onBeginScrub={beginScrub}

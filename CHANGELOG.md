@@ -4,6 +4,14 @@ Mọi thay đổi đáng chú ý của **GalleryPC** được ghi nhận tại �
 
 ## [Unreleased]
 
+## [1.6.3] - 2026-12-15
+
+### Improved
+- **Phóng vừa khít & chế độ rạp phim khi xem Video Fullscreen** ([LightboxModal.tsx](src/features/lightbox/LightboxModal.tsx), [LightboxVideoControls.tsx](src/features/lightbox/LightboxVideoControls.tsx)):
+  - Video độ phân giải nhỏ hơn màn hình tự phóng vừa khít khung giữ nguyên tỷ lệ (`object-contain`) ở cả cửa sổ thường lẫn Fullscreen.
+  - Khi bật Fullscreen lúc xem video, giao diện chuyển sang nền đen thuần, video sát mép 100%, thanh tiêu đề và thanh tua nổi overlay tự ẩn kèm con trỏ sau 2.5s không di chuột (hiện lại khi di chuột hoặc tạm dừng).
+  - Phím `Esc` khi đang Fullscreen thoát Fullscreen trước khi đóng Lightbox, và **Double-click** vào video bật/tắt Fullscreen nhanh.
+
 ## [1.6.2] - 2026-12-14
 
 ### Fixed
