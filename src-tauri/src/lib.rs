@@ -428,6 +428,7 @@ pub fn run() {
             commands::filter_existing_dirs,
             commands::file_save_bytes_to_folder,
             commands::file_download_url_to_folder,
+            commands::file_cleanup_staged,
             commands::file_extract_archives,
             commands::video_trim,
         ])

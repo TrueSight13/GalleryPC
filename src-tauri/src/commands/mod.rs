@@ -587,18 +587,25 @@ pub async fn file_save_bytes_to_folder(
     bytes: Vec<u8>,
     state: State<'_, AppState>,
     app: AppHandle,
-) -> Result<String, String> {
+) -> Result<file_ops::WebSaveResult, String> {
     let db_path = state.db_path.clone();
     let app_clone = app.clone();
-    let saved = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-        let dest = file_ops::save_bytes_to_folder(Path::new(&target_dir), &file_name, &bytes)?;
-        rescan_affected_roots_by_path(&db_path, &app_clone, &[dest.clone(), target_dir])?;
-        Ok(dest)
-    })
+    let res = tauri::async_runtime::spawn_blocking(
+        move || -> Result<file_ops::WebSaveResult, String> {
+            let result =
+                file_ops::save_bytes_to_folder(Path::new(&target_dir), &file_name, &bytes)?;
+            if let file_ops::WebSaveResult::Saved { ref path } = result {
+                rescan_affected_roots_by_path(&db_path, &app_clone, &[path.clone(), target_dir])?;
+            }
+            Ok(result)
+        },
+    )
     .await
     .map_err(|e| e.to_string())??;
-    let _ = app.emit("library-updated", ());
-    Ok(saved)
+    if matches!(res, file_ops::WebSaveResult::Saved { .. }) {
+        let _ = app.emit("library-updated", ());
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -607,18 +614,29 @@ pub async fn file_download_url_to_folder(
     url: String,
     state: State<'_, AppState>,
     app: AppHandle,
-) -> Result<String, String> {
+) -> Result<file_ops::WebSaveResult, String> {
     let db_path = state.db_path.clone();
     let app_clone = app.clone();
-    let saved = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-        let dest = file_ops::download_url_to_folder(Path::new(&target_dir), &url)?;
-        rescan_affected_roots_by_path(&db_path, &app_clone, &[dest.clone(), target_dir])?;
-        Ok(dest)
-    })
+    let res = tauri::async_runtime::spawn_blocking(
+        move || -> Result<file_ops::WebSaveResult, String> {
+            let result = file_ops::download_url_to_folder(Path::new(&target_dir), &url)?;
+            if let file_ops::WebSaveResult::Saved { ref path } = result {
+                rescan_affected_roots_by_path(&db_path, &app_clone, &[path.clone(), target_dir])?;
+            }
+            Ok(result)
+        },
+    )
     .await
     .map_err(|e| e.to_string())??;
-    let _ = app.emit("library-updated", ());
-    Ok(saved)
+    if matches!(res, file_ops::WebSaveResult::Saved { .. }) {
+        let _ = app.emit("library-updated", ());
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub fn file_cleanup_staged(paths: Vec<String>) {
+    file_ops::cleanup_staged_files(&paths);
 }
 
 #[tauri::command]

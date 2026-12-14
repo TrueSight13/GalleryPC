@@ -65,13 +65,16 @@ export function FileConflictModal() {
       try {
         const count = await executeResolvedConflict(pending, nextMap);
         if (count > 0) {
-          const msg = (
-            pending.kind === "paste"
-              ? t.toasts.pasted
-              : pending.isMove
-                ? t.toasts.moved
-                : t.toasts.copiedFiles
-          ).replace("{count}", String(count));
+          const msg =
+            pending.kind === "web_drop"
+              ? t.toasts.browserDropSaved
+              : (
+                  pending.kind === "paste"
+                    ? t.toasts.pasted
+                    : pending.isMove
+                      ? t.toasts.moved
+                      : t.toasts.copiedFiles
+                ).replace("{count}", String(count));
           showToast(msg);
         }
       } catch (err) {

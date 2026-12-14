@@ -2,10 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { useT } from "@/i18n";
 import {
+  type ConflictEntry,
   fileDownloadUrlToFolder,
   fileSaveBytesToFolder,
   filterExistingDirs,
   isTauriEnv,
+  type WebSaveResult,
 } from "@/lib/tauri";
 import { useAppStore } from "@/stores/appStore";
 import { useGalleryStore } from "@/stores/galleryStore";
@@ -88,24 +90,25 @@ function extractBrowserUrl(dt: DataTransfer): string | null {
   return null;
 }
 
-async function saveBrowserUrlToDir(targetDir: string, url: string): Promise<boolean> {
+async function saveBrowserUrlToDir(
+  targetDir: string,
+  url: string,
+): Promise<WebSaveResult | null> {
   if (url.startsWith("data:image/")) {
     const match = /^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/i.exec(url);
-    if (!match) return false;
+    if (!match) return null;
     const ext = match[1].toLowerCase().replace("jpeg", "jpg");
     const binStr = atob(match[2]);
     const bytes = new Array<number>(binStr.length);
     for (let i = 0; i < binStr.length; i++) {
       bytes[i] = binStr.charCodeAt(i);
     }
-    await fileSaveBytesToFolder(targetDir, `web_image.${ext}`, bytes);
-    return true;
+    return fileSaveBytesToFolder(targetDir, `web_image.${ext}`, bytes);
   }
   if (url.startsWith("http://") || url.startsWith("https://")) {
-    await fileDownloadUrlToFolder(targetDir, url);
-    return true;
+    return fileDownloadUrlToFolder(targetDir, url);
   }
-  return false;
+  return null;
 }
 
 /**
@@ -123,6 +126,7 @@ export function useExternalDragDrop(): boolean {
   const refreshFolders = useGalleryStore((s) => s.refreshFolders);
   const refreshQuery = useGalleryStore((s) => s.refreshQuery);
   const moveOrCopyPaths = useGalleryStore((s) => s.moveOrCopyPaths);
+  const setPendingConflict = useGalleryStore((s) => s.setPendingConflict);
   const setPendingFolderDrop = useGalleryStore((s) => s.setPendingFolderDrop);
   const setNativeDropTargetPath = useGalleryStore((s) => s.setNativeDropTargetPath);
   const setNativeDropTargetTabId = useGalleryStore((s) => s.setNativeDropTargetTabId);
@@ -163,6 +167,26 @@ export function useExternalDragDrop(): boolean {
       setExternalDragOver(false);
     };
 
+    const handleWebSaveResult = async (
+      targetDir: string,
+      res: WebSaveResult | null,
+    ) => {
+      if (!res) return;
+      if (res.status === "saved") {
+        showToast(t.toasts.browserDropSaved);
+        await refreshFolders();
+        await refreshQuery();
+        return;
+      }
+      setPendingConflict({
+        kind: "web_drop",
+        sourcePaths: [res.conflict.sourcePath],
+        targetDir,
+        isMove: true,
+        conflicts: [res.conflict],
+      });
+    };
+
     const onWindowDragOver = (e: DragEvent) => {
       const dt = e.dataTransfer;
       if (!dt || isInternalHtmlDrag(dt) || internalDragActiveRef.current) return;
@@ -196,18 +220,36 @@ export function useExternalDragDrop(): boolean {
         void (async () => {
           try {
             let savedCount = 0;
+            const conflicts: ConflictEntry[] = [];
             for (const f of Array.from(dt.files)) {
               if (f.size === 0) continue;
               const buf = await f.arrayBuffer();
-              await fileSaveBytesToFolder(
+              const res = await fileSaveBytesToFolder(
                 targetDir,
                 f.name || "browser_image.png",
                 Array.from(new Uint8Array(buf)),
               );
-              savedCount++;
+              if (res.status === "saved") {
+                savedCount++;
+              } else {
+                conflicts.push(res.conflict);
+              }
             }
             if (savedCount > 0) {
-              showToast(t.toasts.browserDropSaved);
+              await refreshFolders();
+              await refreshQuery();
+              if (conflicts.length === 0) {
+                showToast(t.toasts.browserDropSaved);
+              }
+            }
+            if (conflicts.length > 0) {
+              setPendingConflict({
+                kind: "web_drop",
+                sourcePaths: conflicts.map((c) => c.sourcePath),
+                targetDir,
+                isMove: true,
+                conflicts,
+              });
             }
           } catch (err) {
             showToast(String(err), "error");
@@ -221,9 +263,7 @@ export function useExternalDragDrop(): boolean {
       e.preventDefault();
       e.stopPropagation();
       void saveBrowserUrlToDir(targetDir, url)
-        .then((saved) => {
-          if (saved) showToast(t.toasts.browserDropSaved);
-        })
+        .then((res) => handleWebSaveResult(targetDir, res))
         .catch((err) => showToast(String(err), "error"));
     };
 
@@ -466,10 +506,8 @@ export function useExternalDragDrop(): boolean {
         }
         void (async () => {
           try {
-            const saved = await saveBrowserUrlToDir(targetDir, payload.url);
-            if (saved) showToast(t.toasts.browserDropSaved);
-            await refreshFolders();
-            await refreshQuery();
+            const res = await saveBrowserUrlToDir(targetDir, payload.url);
+            await handleWebSaveResult(targetDir, res);
           } catch (err) {
             showToast(String(err), "error");
           }
@@ -497,6 +535,7 @@ export function useExternalDragDrop(): boolean {
     setNativeDropTargetPath,
     setNativeDropTargetTabId,
     setNativePinDropOver,
+    setPendingConflict,
     setPendingFolderDrop,
     showToast,
     t.gallery.dropNonFolderWarn,

@@ -6,6 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+const WEB_STAGE_PREFIX: &str = "gallerypc_web_stage_";
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConflictEntry {
@@ -18,6 +20,66 @@ pub struct ConflictEntry {
     pub dest_size: i64,
     pub dest_modified_at: i64,
     pub dest_is_dir: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum WebSaveResult {
+    Saved { path: String },
+    Conflict { conflict: ConflictEntry },
+}
+
+fn build_conflict_entry(src: &Path, dest: &Path, file_name: String) -> ConflictEntry {
+    let (source_size, source_modified_at, source_is_dir) = file_meta_info(src);
+    let (dest_size, dest_modified_at, dest_is_dir) = file_meta_info(dest);
+    ConflictEntry {
+        source_path: crate::db::normalize_path(src),
+        source_name: file_name,
+        source_size,
+        source_modified_at,
+        source_is_dir,
+        dest_path: crate::db::normalize_path(dest),
+        dest_size,
+        dest_modified_at,
+        dest_is_dir,
+    }
+}
+
+fn create_web_stage_dir() -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join(format!("{WEB_STAGE_PREFIX}{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create stage folder: {e}"))?;
+    Ok(dir)
+}
+
+fn move_file_cross_volume(src: &Path, dst: &Path) -> Result<(), String> {
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    fs::copy(src, dst).map_err(|e| format!("Failed to save downloaded file: {e}"))?;
+    let _ = fs::remove_file(src);
+    Ok(())
+}
+
+/// Removes temporary staging folders created for conflicting web-browser drops.
+pub fn cleanup_staged_files(paths: &[String]) {
+    let temp_root = crate::db::normalize_path(&std::env::temp_dir());
+    for raw in paths {
+        let p = Path::new(raw);
+        let Some(stage_dir) = p.parent() else {
+            continue;
+        };
+        let Some(stage_name) = stage_dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stage_parent) = stage_dir.parent() else {
+            continue;
+        };
+        if stage_name.starts_with(WEB_STAGE_PREFIX)
+            && crate::db::normalize_path(stage_parent).eq_ignore_ascii_case(&temp_root)
+        {
+            let _ = fs::remove_dir_all(stage_dir);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -539,7 +601,7 @@ pub fn save_bytes_to_folder(
     target_dir: &Path,
     suggested_name: &str,
     bytes: &[u8],
-) -> Result<String, String> {
+) -> Result<WebSaveResult, String> {
     if !target_dir.exists() || !target_dir.is_dir() {
         return Err("Target folder does not exist".to_string());
     }
@@ -551,12 +613,26 @@ pub fn save_bytes_to_folder(
         let ext = guess_ext_from_magic(bytes).unwrap_or("png");
         name = format!("{name}.{ext}");
     }
-    let dest = unique_dest_path(target_dir, &name);
-    fs::write(&dest, bytes).map_err(|e| format!("Failed to save file: {e}"))?;
-    Ok(dest.to_string_lossy().into_owned())
+    let dest = target_dir.join(&name);
+    if !dest.exists() {
+        fs::write(&dest, bytes).map_err(|e| format!("Failed to save file: {e}"))?;
+        return Ok(WebSaveResult::Saved {
+            path: crate::db::normalize_path(&dest),
+        });
+    }
+
+    let stage_dir = create_web_stage_dir()?;
+    let staged = stage_dir.join(&name);
+    if let Err(e) = fs::write(&staged, bytes) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(format!("Failed to stage conflicting file: {e}"));
+    }
+    Ok(WebSaveResult::Conflict {
+        conflict: build_conflict_entry(&staged, &dest, name),
+    })
 }
 
-pub fn download_url_to_folder(target_dir: &Path, url: &str) -> Result<String, String> {
+pub fn download_url_to_folder(target_dir: &Path, url: &str) -> Result<WebSaveResult, String> {
     if !target_dir.exists() || !target_dir.is_dir() {
         return Err("Target folder does not exist".to_string());
     }
@@ -576,14 +652,8 @@ pub fn download_url_to_folder(target_dir: &Path, url: &str) -> Result<String, St
         .into_owned();
     let base_name = sanitize_filename(&decoded_seg, "web_image");
 
-    let tmp_name = format!(
-        ".gallerypc_dl_{}.tmp",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let tmp_path = target_dir.join(&tmp_name);
+    let stage_dir = create_web_stage_dir()?;
+    let tmp_path = stage_dir.join("download.tmp");
 
     let max_filesize_arg = MAX_URL_DOWNLOAD_BYTES.to_string();
     let mut cmd = std::process::Command::new("curl.exe");
@@ -607,21 +677,31 @@ pub fn download_url_to_folder(target_dir: &Path, url: &str) -> Result<String, St
         cmd.creation_flags(0x08000000);
     }
 
-    let status = cmd
-        .status()
-        .map_err(|e| format!("Failed to invoke curl.exe: {e}"))?;
+    let status = match cmd.status() {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(format!("Failed to invoke curl.exe: {e}"));
+        }
+    };
     if !status.success() {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_dir_all(&stage_dir);
         return Err("Failed to download image from browser URL".to_string());
     }
 
-    let meta = fs::metadata(&tmp_path).map_err(|e| format!("Download failed: {e}"))?;
+    let meta = match fs::metadata(&tmp_path) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(format!("Download failed: {e}"));
+        }
+    };
     if meta.len() == 0 {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_dir_all(&stage_dir);
         return Err("Downloaded file is empty".to_string());
     }
     if meta.len() > MAX_URL_DOWNLOAD_BYTES {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_dir_all(&stage_dir);
         return Err("Downloaded file exceeds 100 MB limit".to_string());
     }
 
@@ -633,18 +713,29 @@ pub fn download_url_to_folder(target_dir: &Path, url: &str) -> Result<String, St
     let final_name = match resolve_downloaded_media_filename(&base_name, &magic[..magic_len]) {
         Ok(name) => name,
         Err(err) => {
-            let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_dir_all(&stage_dir);
             return Err(err);
         }
     };
 
-    let dest = unique_dest_path(target_dir, &final_name);
-    fs::rename(&tmp_path, &dest).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("Failed to finalize downloaded file: {e}")
-    })?;
+    let dest = target_dir.join(&final_name);
+    if !dest.exists() {
+        let res = move_file_cross_volume(&tmp_path, &dest);
+        let _ = fs::remove_dir_all(&stage_dir);
+        res?;
+        return Ok(WebSaveResult::Saved {
+            path: crate::db::normalize_path(&dest),
+        });
+    }
 
-    Ok(dest.to_string_lossy().into_owned())
+    let staged = stage_dir.join(&final_name);
+    if let Err(e) = fs::rename(&tmp_path, &staged) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(format!("Failed to stage downloaded file: {e}"));
+    }
+    Ok(WebSaveResult::Conflict {
+        conflict: build_conflict_entry(&staged, &dest, final_name),
+    })
 }
 
 #[cfg(test)]
@@ -853,6 +944,53 @@ mod tests {
             resolve_downloaded_media_filename("clip", &webm_magic).unwrap(),
             "clip.webm"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_save_bytes_conflict_staging_and_cleanup() {
+        let root = make_temp_dir("web_stage");
+        let old_bytes = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2];
+        let new_bytes = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7];
+
+        // First save creates photo.png directly
+        let first = save_bytes_to_folder(&root, "photo.png", &old_bytes).unwrap();
+        let saved_path = match first {
+            WebSaveResult::Saved { path } => path,
+            WebSaveResult::Conflict { .. } => panic!("Expected Saved on first drop"),
+        };
+        assert_eq!(fs::read(&saved_path).unwrap(), old_bytes);
+
+        // Second save with same filename stages incoming file and returns Conflict
+        let second = save_bytes_to_folder(&root, "photo.png", &new_bytes).unwrap();
+        let conflict = match second {
+            WebSaveResult::Conflict { conflict } => conflict,
+            WebSaveResult::Saved { .. } => panic!("Expected Conflict on duplicate filename"),
+        };
+        assert_eq!(conflict.source_name, "photo.png");
+        assert!(Path::new(&conflict.source_path).exists());
+        assert!(conflict.source_path.contains(WEB_STAGE_PREFIX));
+        assert_eq!(conflict.dest_path, saved_path);
+
+        // Resolving with "replace" moves staged bytes over destination
+        let mut res_map = HashMap::new();
+        res_map.insert(conflict.source_path.to_lowercase(), "replace".to_string());
+        let moved = copy_or_move_items_with_resolutions(
+            &[conflict.source_path.clone()],
+            &root,
+            true,
+            Some(&res_map),
+        )
+        .unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(fs::read(&saved_path).unwrap(), new_bytes);
+
+        // Cleanup removes stage dir in %TEMP% and refuses to touch real files outside stage dir
+        let stage_dir = Path::new(&conflict.source_path).parent().unwrap().to_path_buf();
+        cleanup_staged_files(&[conflict.source_path, saved_path.clone()]);
+        assert!(!stage_dir.exists());
+        assert!(Path::new(&saved_path).exists());
 
         let _ = fs::remove_dir_all(&root);
     }

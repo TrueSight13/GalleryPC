@@ -12,6 +12,7 @@ import {
   type ConflictEntry,
   type ConflictResolutionChoice,
   fileCheckConflicts,
+  fileCleanupStaged,
   fileCreateFolder,
   fileDelete,
   fileExtractArchives,
@@ -101,7 +102,7 @@ export interface PendingFolderDrop {
 }
 
 export interface PendingConflictBatch {
-  kind: "paste" | "move_or_copy";
+  kind: "paste" | "move_or_copy" | "web_drop";
   sourcePaths: string[];
   targetDir: string;
   isMove: boolean;
@@ -935,7 +936,13 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
     })),
   clearStagedAddFolders: () => set({ stagedAddFolders: [] }),
   setPendingFolderDrop: (pendingFolderDrop) => set({ pendingFolderDrop }),
-  setPendingConflict: (pendingConflict) => set({ pendingConflict }),
+  setPendingConflict: (pendingConflict) => {
+    const prev = get().pendingConflict;
+    if (prev && prev.kind === "web_drop" && prev !== pendingConflict) {
+      void fileCleanupStaged(prev.sourcePaths);
+    }
+    set({ pendingConflict });
+  },
   executeResolvedConflict: async (batch, resolutions) => {
     set({ pendingConflict: null });
     if (batch.kind === "paste") {
@@ -947,18 +954,24 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
       await get().refreshQuery();
       return res.pastedPaths.length;
     }
-    const moved = await fileMoveOrCopy(
-      batch.sourcePaths,
-      batch.targetDir,
-      batch.isMove,
-      resolutions,
-    );
-    if (batch.isMove) {
-      set({ cutPaths: new Set() });
+    try {
+      const moved = await fileMoveOrCopy(
+        batch.sourcePaths,
+        batch.targetDir,
+        batch.isMove,
+        resolutions,
+      );
+      if (batch.isMove && batch.kind !== "web_drop") {
+        set({ cutPaths: new Set() });
+      }
+      await get().refreshFolders();
+      await get().refreshQuery();
+      return moved.length;
+    } finally {
+      if (batch.kind === "web_drop") {
+        void fileCleanupStaged(batch.sourcePaths);
+      }
     }
-    await get().refreshFolders();
-    await get().refreshQuery();
-    return moved.length;
   },
   setNativeDropTargetPath: (nativeDropTargetPath) => set({ nativeDropTargetPath }),
   setNativeDropTargetTabId: (nativeDropTargetTabId) =>

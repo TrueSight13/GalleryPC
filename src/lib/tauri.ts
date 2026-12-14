@@ -374,12 +374,16 @@ export async function fileExtractArchives(
   return invoke<string[]>("file_extract_archives", { paths, intoSubfolder });
 }
 
+export type WebSaveResult =
+  | { status: "saved"; path: string }
+  | { status: "conflict"; conflict: ConflictEntry };
+
 export async function fileSaveBytesToFolder(
   targetDir: string,
   fileName: string,
   bytes: number[],
-): Promise<string> {
-  return invoke<string>("file_save_bytes_to_folder", {
+): Promise<WebSaveResult> {
+  return invoke<WebSaveResult>("file_save_bytes_to_folder", {
     targetDir,
     fileName,
     bytes,
@@ -389,8 +393,13 @@ export async function fileSaveBytesToFolder(
 export async function fileDownloadUrlToFolder(
   targetDir: string,
   url: string,
-): Promise<string> {
-  return invoke<string>("file_download_url_to_folder", { targetDir, url });
+): Promise<WebSaveResult> {
+  return invoke<WebSaveResult>("file_download_url_to_folder", { targetDir, url });
+}
+
+export async function fileCleanupStaged(paths: string[]): Promise<void> {
+  if (!isTauriEnv() || paths.length === 0) return;
+  return invoke<void>("file_cleanup_staged", { paths });
 }
 
 export type TrimSaveMode = "copy" | "save_as" | "overwrite";

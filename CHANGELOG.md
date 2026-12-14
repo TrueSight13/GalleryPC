@@ -4,6 +4,12 @@ Mọi thay đổi đáng chú ý của **GalleryPC** được ghi nhận tại �
 
 ## [Unreleased]
 
+## [1.6.2] - 2026-12-14
+
+### Fixed
+- **Hỏi xử lý trùng tên khi kéo thả ảnh/media từ trình duyệt web** ([file_ops/mod.rs](src-tauri/src/file_ops/mod.rs), [commands/mod.rs](src-tauri/src/commands/mod.rs), [lib.rs](src-tauri/src/lib.rs), [tauri.ts](src/lib/tauri.ts), [galleryStore.ts](src/stores/galleryStore.ts), [FileConflictModal.tsx](src/features/dialogs/FileConflictModal.tsx), [useExternalDragDrop.ts](src/hooks/useExternalDragDrop.ts)):
+  - Khi kéo ảnh từ trình duyệt về thư mục đã có file trùng tên, `save_bytes_to_folder` và `download_url_to_folder` tạm giữ file mới trong `%TEMP%\gallerypc_web_stage_*` (`WebSaveResult::Conflict`) thay vì âm thầm đổi thành `tên (2).ext`, hiển thị hộp thoại `FileConflictModal` (so sánh ảnh xem trước hai bên, chọn **Replace** / **Skip** / **Keep both**), và tự động dọn thư mục tạm qua `file_cleanup_staged` khi hoàn tất hoặc hủy/bỏ qua.
+
 ### Documentation
 - **Cập nhật hướng dẫn chạy & tự đóng gói trong `README.md` (song ngữ VI/EN):** Đổi toàn bộ lệnh sang `npm.cmd` / `npx.cmd` tương thích Windows PowerShell, trình bày từng bước (Bước 1–4), tách riêng khung Copy cho `npx.cmd tauri build` vs `npx.cmd tauri dev`, và thêm lệnh mở thẳng thư mục xuất file `.exe` / bộ cài (`explorer.exe .\src-tauri\target\release`).
 
