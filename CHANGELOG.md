@@ -4,6 +4,12 @@ Mọi thay đổi đáng chú ý của **GalleryPC** được ghi nhận tại �
 
 ## [Unreleased]
 
+## [1.6.4] - 2026-12-15
+
+### Fixed
+- **Đồng bộ thứ tự duyệt Ảnh/Video theo đúng sắp xếp của Windows File Explorer khi mở qua Default App / Open With** ([win32/mod.rs](src-tauri/src/win32/mod.rs), [scanner/mod.rs](src-tauri/src/scanner/mod.rs)):
+  - Khi mở 1 hoặc nhiều ảnh/video từ File Explorer, app đọc trực tiếp thứ tự hiển thị từ tab Explorer đang mở (`IShellWindows` → `IFolderView2`) cho thư mục `≤ 1.500` mục, hoặc đọc cột sắp xếp chính (`GetSortColumns`: Name / Date modified / Date created / Size / Type) cho thư mục lớn; tự động fallback về Tên A → Z (Natural Sort) nếu không có cửa sổ Explorer tương ứng.
+
 ## [1.6.3] - 2026-12-15
 
 ### Improved

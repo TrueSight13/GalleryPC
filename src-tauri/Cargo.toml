@@ -1,6 +1,6 @@
 [package]
 name = "gallery-pc"
-version = "1.6.3"
+version = "1.6.4"
 description = "Fast desktop photo and video folder gallery for Windows 11"
 authors = ["GalleryPC"]
 edition = "2021"

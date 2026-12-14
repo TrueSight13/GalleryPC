@@ -9,9 +9,26 @@ pub struct ShellMediaProps {
     pub duration_ms: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplorerSortKey {
+    Name,
+    DateModified,
+    DateCreated,
+    Size,
+    Type,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExplorerFolderOrder {
+    /// Exact visual path order from Explorer's IFolderView2 (for folders <= 1,500 items).
+    ExactPaths(Vec<String>),
+    /// Primary sort column from Explorer's IFolderView2 (O(1) COM fallback for huge folders).
+    SortColumn { key: ExplorerSortKey, asc: bool },
+}
+
 #[cfg(windows)]
 mod imp {
-    use super::ShellMediaProps;
+    use super::{ExplorerFolderOrder, ExplorerSortKey, ShellMediaProps};
     use image::codecs::jpeg::JpegEncoder;
     use image::imageops::FilterType;
     use image::{ColorType, DynamicImage, RgbImage};
@@ -21,7 +38,7 @@ mod imp {
     use std::os::windows::process::CommandExt;
     use std::path::Path;
     use std::ptr::{copy_nonoverlapping, null_mut};
-    use windows::core::{implement, GUID, HRESULT, PCWSTR, PROPVARIANT};
+    use windows::core::{implement, Interface, GUID, HRESULT, PCWSTR, PROPVARIANT, PWSTR, VARIANT};
     use windows::Win32::Foundation::{
         BOOL, COLORREF, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, FILETIME,
         GlobalFree, HANDLE, HGLOBAL, HWND, POINT, RPC_E_CHANGED_MODE, SIZE, S_OK,
@@ -34,8 +51,8 @@ mod imp {
         PropVariantToFileTime, PropVariantToUInt32, PropVariantToUInt64,
     };
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, IDataObject, CLSCTX_INPROC_SERVER,
-        COINIT_APARTMENTTHREADED,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDataObject,
+        IServiceProvider, CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
     };
     use windows::Win32::System::Ole::{
         DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize, DROPEFFECT,
@@ -60,12 +77,14 @@ mod imp {
     };
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
-        BHID_DataObject, CLSID_DragDropHelper, DragQueryFileW, IDragSourceHelper,
-        ILCreateFromPathW, ILFree, IShellItemArray, IShellItemImageFactory, SHChangeNotify,
-        SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists, SHOpenFolderAndSelectItems,
-        ShellExecuteExW, ShellExecuteW, DROPFILES, HDROP, SEE_MASK_INVOKEIDLIST,
-        SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHDRAGIMAGE, SHELLEXECUTEINFOW, SIIGBF_BIGGERSIZEOK,
-        SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
+        BHID_DataObject, CLSID_DragDropHelper, DragQueryFileW, IDragSourceHelper, IFolderView2,
+        ILCreateFromPathW, ILFree, IPersistFolder2, IShellBrowser, IShellItemArray,
+        IShellItemImageFactory, IShellWindows, SHChangeNotify, SHCreateItemFromParsingName,
+        SHCreateShellItemArrayFromIDLists, SHGetNameFromIDList, SHOpenFolderAndSelectItems,
+        ShellExecuteExW, ShellExecuteW, ShellWindows, DROPFILES, HDROP, SEE_MASK_INVOKEIDLIST,
+        SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHDRAGIMAGE, SHELLEXECUTEINFOW, SID_STopLevelBrowser,
+        SIGDN_FILESYSPATH, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
+        SORTCOLUMN, SORTDIRECTION, SVGIO_ALLVIEW, SVGIO_FLAG_VIEWORDER, SVGIO_SELECTION, _SVGIO,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER,
@@ -1208,6 +1227,156 @@ mod imp {
 
         Ok(())
     }
+
+    fn pwstr_to_string_and_free(pwstr: PWSTR) -> Option<String> {
+        if pwstr.is_null() {
+            return None;
+        }
+        let s = unsafe { pwstr.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(pwstr.0 as *const _)) };
+        s
+    }
+
+    fn shell_item_array_paths(arr: &IShellItemArray) -> Vec<String> {
+        let count = unsafe { arr.GetCount() }.unwrap_or(0);
+        let mut paths = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            if let Ok(item) = unsafe { arr.GetItemAt(i) } {
+                if let Ok(pwstr) = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) } {
+                    if let Some(s) = pwstr_to_string_and_free(pwstr) {
+                        paths.push(s);
+                    }
+                }
+            }
+        }
+        paths
+    }
+
+    fn map_explorer_propkey(pk: &PROPERTYKEY) -> ExplorerSortKey {
+        const FMTID_STORAGE: GUID = GUID::from_u128(0xB725F130_47EF_101A_A5F1_02608C9EEBAC);
+        const FMTID_SHELL_DETAILS: GUID = GUID::from_u128(0x28636AA6_953D_11D2_B5D6_00C04FD918D0);
+        const FMTID_ITEM_DATE: GUID = GUID::from_u128(0xF7DB74B4_4287_4103_AFBA_F1B13DCD75CF);
+        if pk.fmtid == FMTID_STORAGE {
+            match pk.pid {
+                14 => ExplorerSortKey::DateModified,
+                15 => ExplorerSortKey::DateCreated,
+                12 => ExplorerSortKey::Size,
+                4 => ExplorerSortKey::Type,
+                _ => ExplorerSortKey::Name,
+            }
+        } else if pk.fmtid == FMTID_SHELL_DETAILS && pk.pid == 11 {
+            ExplorerSortKey::Type
+        } else if (pk.fmtid == FMTID_ITEM_DATE && pk.pid == 100)
+            || *pk == PKEY_PHOTO_DATE_TAKEN
+        {
+            // Proxy Date/Date Taken sort with DateModified on >1,500-item folders to avoid full EXIF scan
+            ExplorerSortKey::DateModified
+        } else {
+            ExplorerSortKey::Name
+        }
+    }
+
+    /// Reads the active sort/display order of an open File Explorer window/tab showing `folder_dir`.
+    pub fn get_explorer_folder_order(
+        folder_dir: &Path,
+        selected_file: Option<&Path>,
+    ) -> Option<ExplorerFolderOrder> {
+        const MAX_EXACT_VIEW_ITEMS: i32 = 1500;
+        let _com = init_com_sta();
+        let shell_windows: IShellWindows =
+            unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }.ok()?;
+        let win_count = unsafe { shell_windows.Count() }.ok()?;
+        if win_count <= 0 {
+            return None;
+        }
+
+        let target_dir_key = crate::db::normalize_path_key(&crate::db::normalize_path(folder_dir));
+        let target_file_key =
+            selected_file.map(|p| crate::db::normalize_path_key(&crate::db::normalize_path(p)));
+
+        let mut chosen: Option<IFolderView2> = None;
+        for i in 0..win_count {
+            let Ok(disp) = (unsafe { shell_windows.Item(&VARIANT::from(i)) }) else {
+                continue;
+            };
+            let Ok(sp) = disp.cast::<IServiceProvider>() else {
+                continue;
+            };
+            let Ok(sb) = (unsafe { sp.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) }) else {
+                continue;
+            };
+            let Ok(sv) = (unsafe { sb.QueryActiveShellView() }) else {
+                continue;
+            };
+            let Ok(fv) = sv.cast::<IFolderView2>() else {
+                continue;
+            };
+            let Ok(pf) = (unsafe { fv.GetFolder::<IPersistFolder2>() }) else {
+                continue;
+            };
+            let Ok(pidl) = (unsafe { pf.GetCurFolder() }) else {
+                continue;
+            };
+            let folder_path = unsafe { SHGetNameFromIDList(pidl, SIGDN_FILESYSPATH) }
+                .ok()
+                .and_then(pwstr_to_string_and_free);
+            unsafe { ILFree(Some(pidl as *const _)) };
+
+            let Some(fp) = folder_path else {
+                continue;
+            };
+            if crate::db::normalize_path_key(&fp) != target_dir_key {
+                continue;
+            }
+
+            if let Some(ref file_key) = target_file_key {
+                if let Ok(sel) = unsafe { fv.Items::<IShellItemArray>(SVGIO_SELECTION) } {
+                    if shell_item_array_paths(&sel)
+                        .into_iter()
+                        .any(|p| crate::db::normalize_path_key(&p) == *file_key)
+                    {
+                        chosen = Some(fv);
+                        break;
+                    }
+                }
+            }
+            if chosen.is_none() {
+                chosen = Some(fv);
+            }
+        }
+
+        let fv = chosen?;
+        let count = unsafe { fv.ItemCount(SVGIO_ALLVIEW) }.unwrap_or(0);
+        if count > 0 && count <= MAX_EXACT_VIEW_ITEMS {
+            let flags = _SVGIO(SVGIO_ALLVIEW.0 | SVGIO_FLAG_VIEWORDER.0);
+            if let Ok(items) = unsafe { fv.Items::<IShellItemArray>(flags) } {
+                let paths = shell_item_array_paths(&items);
+                if !paths.is_empty() {
+                    return Some(ExplorerFolderOrder::ExactPaths(paths));
+                }
+            }
+        }
+
+        let col_count = unsafe { fv.GetSortColumnCount() }.unwrap_or(0);
+        if col_count >= 1 {
+            let len = (col_count as usize).min(4);
+            let mut cols = vec![
+                SORTCOLUMN {
+                    propkey: PROPERTYKEY::default(),
+                    direction: SORTDIRECTION(0),
+                };
+                len
+            ];
+            if unsafe { fv.GetSortColumns(&mut cols) }.is_ok() {
+                return Some(ExplorerFolderOrder::SortColumn {
+                    key: map_explorer_propkey(&cols[0].propkey),
+                    asc: cols[0].direction.0 >= 0,
+                });
+            }
+        }
+
+        None
+    }
 }
 
 #[cfg(not(windows))]
@@ -1261,6 +1430,12 @@ mod imp {
     }
     pub fn register_default_app_and_open_settings() -> Result<(), String> {
         Err("Default app registration unavailable on non-Windows".to_string())
+    }
+    pub fn get_explorer_folder_order(
+        _folder_dir: &Path,
+        _selected_file: Option<&Path>,
+    ) -> Option<super::ExplorerFolderOrder> {
+        None
     }
 }
 

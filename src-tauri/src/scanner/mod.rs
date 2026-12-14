@@ -19,7 +19,7 @@ use crate::db::{
     batch_update_metadata, fetch_pending_metadata_items, list_watched_folders, normalize_path,
     normalize_path_key, now_unix_secs, open_connection, MetadataUpdate, PendingMetadataItem,
 };
-use crate::win32::{init_com_sta, read_shell_properties};
+use crate::win32::{init_com_sta, read_shell_properties, ExplorerFolderOrder, ExplorerSortKey};
 
 const IMAGE_EXTS: &[&str] = &[
     "jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "ico", "tif", "tiff", "heic", "heif",
@@ -126,6 +126,47 @@ fn build_loose_media_item(
     })
 }
 
+fn sort_loose_media_items(
+    items: &mut [crate::db::MediaItem],
+    order: Option<ExplorerFolderOrder>,
+) {
+    match order {
+        Some(ExplorerFolderOrder::ExactPaths(paths)) => {
+            let mut rank = HashMap::with_capacity(paths.len());
+            for (idx, p) in paths.into_iter().enumerate() {
+                rank.entry(normalize_path_key(&p)).or_insert(idx);
+            }
+            items.sort_by(|a, b| {
+                let ra = rank.get(&normalize_path_key(&a.path)).copied().unwrap_or(usize::MAX);
+                let rb = rank.get(&normalize_path_key(&b.path)).copied().unwrap_or(usize::MAX);
+                ra.cmp(&rb)
+                    .then_with(|| natord::compare_ignore_case(&a.name, &b.name))
+            });
+        }
+        Some(ExplorerFolderOrder::SortColumn { key, asc }) => {
+            items.sort_by(|a, b| {
+                let mut ord = match key {
+                    ExplorerSortKey::Name => natord::compare_ignore_case(&a.name, &b.name),
+                    ExplorerSortKey::DateModified => a.modified_at.cmp(&b.modified_at),
+                    ExplorerSortKey::DateCreated => a.created_at.cmp(&b.created_at),
+                    ExplorerSortKey::Size => a.size.cmp(&b.size),
+                    ExplorerSortKey::Type => a.ext.cmp(&b.ext),
+                };
+                if !asc {
+                    ord = ord.reverse();
+                }
+                if key != ExplorerSortKey::Name {
+                    ord = ord.then_with(|| natord::compare_ignore_case(&a.name, &b.name));
+                }
+                ord
+            });
+        }
+        None => {
+            items.sort_by(|a, b| natord::compare_ignore_case(&a.name, &b.name));
+        }
+    }
+}
+
 /// Lists all supported image/video files in the same directory as `file_path`
 /// without mutating `watched_folders` or `media_items` (for Open With / Default App mode).
 pub fn list_sibling_media_items(
@@ -148,7 +189,8 @@ pub fn list_sibling_media_items(
         }
     }
 
-    items.sort_by(|a, b| natord::compare_ignore_case(&a.name, &b.name));
+    let explorer_order = crate::win32::get_explorer_folder_order(parent, Some(&canonical));
+    sort_loose_media_items(&mut items, explorer_order);
     Ok(items)
 }
 
@@ -179,7 +221,11 @@ pub fn list_specific_media_items(
         }
     }
 
-    items.sort_by(|a, b| natord::compare_ignore_case(&a.name, &b.name));
+    let first_path = items.first().map(|it| PathBuf::from(&it.path));
+    let explorer_order = first_path
+        .as_deref()
+        .and_then(|p| p.parent().and_then(|dir| crate::win32::get_explorer_folder_order(dir, Some(p))));
+    sort_loose_media_items(&mut items, explorer_order);
     Ok(items)
 }
 
@@ -1571,5 +1617,77 @@ mod tests {
         assert_eq!(parsed.height, Some(720));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn dummy_loose_item(name: &str, ext: &str, size: i64, modified_at: i64) -> crate::db::MediaItem {
+        let path = format!("C:\\Temp\\{name}");
+        crate::db::MediaItem {
+            id: format!("loose:{path}"),
+            root_folder_id: "loose".to_string(),
+            path,
+            parent_dir: "C:\\Temp".to_string(),
+            name: name.to_string(),
+            ext: ext.to_string(),
+            media_type: "image".to_string(),
+            size,
+            created_at: modified_at,
+            modified_at,
+            taken_at: None,
+            width: None,
+            height: None,
+            duration_ms: None,
+            is_favorite: false,
+        }
+    }
+
+    #[test]
+    fn test_sort_loose_media_items_matches_explorer_order() {
+        let base = vec![
+            dummy_loose_item("img_10.jpg", "jpg", 200, 10),
+            dummy_loose_item("img_2.png", "png", 500, 30),
+            dummy_loose_item("clip.mp4", "mp4", 100, 20),
+        ];
+
+        // ExactPaths preserves Explorer order and places unlisted files last in natural order
+        let mut exact = base.clone();
+        sort_loose_media_items(
+            &mut exact,
+            Some(ExplorerFolderOrder::ExactPaths(vec![
+                "C:\\Temp\\clip.mp4".to_string(),
+                "C:\\Temp\\IMG_10.JPG".to_string(),
+            ])),
+        );
+        let exact_names: Vec<&str> = exact.iter().map(|it| it.name.as_str()).collect();
+        assert_eq!(exact_names, vec!["clip.mp4", "img_10.jpg", "img_2.png"]);
+
+        // SortColumn DateModified desc -> img_2 (30), clip (20), img_10 (10)
+        let mut by_date = base.clone();
+        sort_loose_media_items(
+            &mut by_date,
+            Some(ExplorerFolderOrder::SortColumn {
+                key: ExplorerSortKey::DateModified,
+                asc: false,
+            }),
+        );
+        let date_names: Vec<&str> = by_date.iter().map(|it| it.name.as_str()).collect();
+        assert_eq!(date_names, vec!["img_2.png", "clip.mp4", "img_10.jpg"]);
+
+        // SortColumn Size desc -> img_2 (500), img_10 (200), clip (100)
+        let mut by_size = base.clone();
+        sort_loose_media_items(
+            &mut by_size,
+            Some(ExplorerFolderOrder::SortColumn {
+                key: ExplorerSortKey::Size,
+                asc: false,
+            }),
+        );
+        let size_names: Vec<&str> = by_size.iter().map(|it| it.name.as_str()).collect();
+        assert_eq!(size_names, vec!["img_2.png", "img_10.jpg", "clip.mp4"]);
+
+        // None fallback -> natural Name asc
+        let mut fallback = base;
+        sort_loose_media_items(&mut fallback, None);
+        let fallback_names: Vec<&str> = fallback.iter().map(|it| it.name.as_str()).collect();
+        assert_eq!(fallback_names, vec!["clip.mp4", "img_2.png", "img_10.jpg"]);
     }
 }
