@@ -33,22 +33,22 @@ Trình quản lý và duyệt ảnh/video hiệu năng cao dành cho **Windows 1
 
 ### Cài đặt & Chạy từ mã nguồn
 
-```bash
+```powershell
 # Cài đặt thư viện frontend
-npm install
+npm.cmd install
 
 # Chạy ứng dụng ở chế độ phát triển (Vite + Tauri)
-npx tauri dev
+npx.cmd tauri dev
 
 # Kiểm tra TypeScript & build frontend
-npm run build
+npm.cmd run build
 
 # Kiểm tra & chạy unit test Rust backend
 cargo check --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml
 
 # Đóng gói bộ cài đặt (.exe / .msi)
-npx tauri build
+npx.cmd tauri build
 ```
 
 ### Giấy phép
@@ -86,22 +86,22 @@ GalleryPC combines a clean, responsive media timeline and immersive lightbox vie
 
 ### Development
 
-```bash
+```powershell
 # Install frontend dependencies
-npm install
+npm.cmd install
 
 # Run in development mode (Vite + Tauri)
-npx tauri dev
+npx.cmd tauri dev
 
 # Type-check and build frontend
-npm run build
+npm.cmd run build
 
 # Check and test Rust backend
 cargo check --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml
 
 # Build production installer (.exe / .msi)
-npx tauri build
+npx.cmd tauri build
 ```
 
 ### License
