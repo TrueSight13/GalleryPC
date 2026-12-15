@@ -6,7 +6,7 @@ Mọi thay đổi đáng chú ý của **GalleryPC** được ghi nhận tại �
 
 ### Docs
 - Bổ sung bộ 4 ảnh chụp màn hình HiDPI (`2048 × 1600` px, định dạng `.webp`) vào `docs/screenshots/` và hiển thị dạng lưới 2×2 ngay đầu [README.md](README.md).
-- Bổ sung nút badge và liên kết tải trực tiếp [GalleryPC trên Microsoft Store](https://apps.microsoft.com/detail/9MWL82VKLXT4) vào đầu [README.md](README.md) cùng mục tải nhanh cho cả Tiếng Việt & English.
+- Bổ sung nút badge và liên kết tải trực tiếp [GalleryPC trên Microsoft Store](https://apps.microsoft.com/detail/9MWL82VKLXT4) vào đầu [README.md](README.md), đưa phần **English** lên trước **Tiếng Việt**.
 
 ## [1.6.4] - 2026-12-15
 
