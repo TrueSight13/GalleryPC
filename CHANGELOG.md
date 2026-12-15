@@ -4,6 +4,9 @@ Mọi thay đổi đáng chú ý của **GalleryPC** được ghi nhận tại �
 
 ## [Unreleased]
 
+### Docs
+- Bổ sung bộ 4 ảnh chụp màn hình HiDPI (`2048 × 1600` px, định dạng `.webp`) vào `docs/screenshots/` và hiển thị dạng lưới 2×2 ngay đầu [README.md](README.md).
+
 ## [1.6.4] - 2026-12-15
 
 ### Fixed

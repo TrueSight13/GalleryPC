@@ -2,6 +2,29 @@
 
 > **Ngôn ngữ / Language:** [Tiếng Việt](#tiếng-việt) | [English](#english)
 
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/01-temp-folder-dark.webp" alt="GalleryPC Dark Mode — Multi-Tab & Temporary Folder" /><br />
+      <sub><b>Dark Mode</b> · Multi-Tab &amp; Temporary Folder</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/02-light-mode-vi.webp" alt="GalleryPC Light Mode — Bilingual VI / EN" /><br />
+      <sub><b>Light Mode</b> · Bilingual (VI / EN)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/03-explorer-context-menu.webp" alt="GalleryPC Explorer Context Menu & Multi-Select" /><br />
+      <sub><b>Explorer Actions</b> · Right-Click Menu &amp; Multi-Select</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/04-quick-look.webp" alt="GalleryPC Quick Look Preview with Space" /><br />
+      <sub><b>Quick Look (<code>Space</code>)</b> · Instant Floating Preview</sub>
+    </td>
+  </tr>
+</table>
+
 ---
 
 ## Tiếng Việt
