@@ -1,5 +1,9 @@
 # GalleryPC
 
+<a href="https://apps.microsoft.com/detail/9MWL82VKLXT4">
+  <img src="https://get.microsoft.com/images/en-us%20dark.svg" width="200" alt="Get it from Microsoft Store" />
+</a>
+
 > **Ngôn ngữ / Language:** [Tiếng Việt](#tiếng-việt) | [English](#english)
 
 <table>
@@ -46,6 +50,10 @@ Trình quản lý và duyệt ảnh/video hiệu năng cao dành cho **Windows 1
 
 - **Frontend:** React 19, TypeScript, Vite 6, Tailwind CSS v4, Zustand, Lucide React, `@tanstack/react-virtual`
 - **Backend:** Tauri v2, Rust (`2021`), SQLite (`rusqlite` chế độ WAL), `windows` (Win32 COM / OLE / Shell APIs), `notify`, `kamadak-exif`, `image`, `trash`, `natord`
+
+### Tải về (Khuyên dùng)
+
+- **Microsoft Store:** Tải trực tiếp [GalleryPC trên Microsoft Store](https://apps.microsoft.com/detail/9MWL82VKLXT4) — cài đặt 1 click, tự động cập nhật, không cần cài môi trường lập trình.
 
 ### Yêu cầu môi trường (Windows 11)
 
@@ -128,6 +136,10 @@ GalleryPC combines a clean, responsive media timeline and immersive lightbox vie
 
 - **Frontend:** React 19, TypeScript, Vite 6, Tailwind CSS v4, Zustand, Lucide React, `@tanstack/react-virtual`
 - **Backend:** Tauri v2, Rust (`2021`), SQLite (`rusqlite` in WAL mode), `windows` (Win32 COM / OLE / Shell APIs), `notify`, `kamadak-exif`, `image`, `trash`, `natord`
+
+### Download (Recommended)
+
+- **Microsoft Store:** Install directly from the [Microsoft Store](https://apps.microsoft.com/detail/9MWL82VKLXT4) — one-click install with automatic updates, no build tools required.
 
 ### Prerequisites (Windows 11)
 
