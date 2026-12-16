@@ -178,6 +178,13 @@ export const vi = {
     pasteTargetTitle: "Chọn thư mục đích để dán",
     moveTargetTitle: "Chọn thư mục đích để di chuyển",
     chooseSubfolderHint: "Chọn một thư mục đã thêm bên dưới:",
+    extractPasswordTitle: "Nhập mật khẩu giải nén",
+    extractPasswordLabel: "Mật khẩu",
+    extractPasswordPlaceholder: "Nhập mật khẩu tệp nén...",
+    extractPasswordBtn: "Giải nén",
+    extractWrongPassword: "Sai mật khẩu, vui lòng thử lại.",
+    extractPasswordNeedsTool:
+      "Tệp nén có mật khẩu cần cài đặt WinRAR, 7-Zip hoặc NanaZip trên máy.",
     addFolderTitle: "Thêm thư mục",
     addFolderTabThisPc: "Thêm vào This PC",
     addFolderTabTemp: "Thư mục tạm thời",

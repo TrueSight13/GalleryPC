@@ -109,6 +109,13 @@ export interface PendingConflictBatch {
   conflicts: ConflictEntry[];
 }
 
+export interface PendingExtractPassword {
+  paths: string[];
+  intoSubfolder: boolean;
+  archiveName: string;
+  wrongPassword: boolean;
+}
+
 interface GalleryState {
   appVersion: string;
   folders: WatchedFolder[];
@@ -153,6 +160,7 @@ interface GalleryState {
   stagedAddFolders: string[];
   pendingFolderDrop: PendingFolderDrop | null;
   pendingConflict: PendingConflictBatch | null;
+  pendingExtractPassword: PendingExtractPassword | null;
   nativeDropTargetPath: string | null;
   nativeDropTargetTabId: string | null;
   nativePinDropOver: boolean;
@@ -210,6 +218,7 @@ interface GalleryState {
   clearStagedAddFolders: () => void;
   setPendingFolderDrop: (drop: PendingFolderDrop | null) => void;
   setPendingConflict: (batch: PendingConflictBatch | null) => void;
+  setPendingExtractPassword: (req: PendingExtractPassword | null) => void;
   executeResolvedConflict: (
     batch: PendingConflictBatch,
     resolutions: Record<string, ConflictResolutionChoice>,
@@ -230,7 +239,8 @@ interface GalleryState {
   extractArchivePaths: (
     paths: string[],
     intoSubfolder: boolean,
-  ) => Promise<void>;
+    password?: string,
+  ) => Promise<boolean>;
   moveOrCopyPaths: (
     sourcePaths: string[],
     targetDir: string,
@@ -285,6 +295,7 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
   stagedAddFolders: [],
   pendingFolderDrop: null,
   pendingConflict: null,
+  pendingExtractPassword: null,
   nativeDropTargetPath: null,
   nativeDropTargetTabId: null,
   nativePinDropOver: false,
@@ -943,6 +954,8 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
     }
     set({ pendingConflict });
   },
+  setPendingExtractPassword: (pendingExtractPassword) =>
+    set({ pendingExtractPassword }),
   executeResolvedConflict: async (batch, resolutions) => {
     set({ pendingConflict: null });
     if (batch.kind === "paste") {
@@ -1165,11 +1178,45 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
     await get().refreshQuery();
   },
 
-  extractArchivePaths: async (paths, intoSubfolder) => {
-    if (paths.length === 0) return;
-    await fileExtractArchives(paths, intoSubfolder);
-    await get().refreshFolders();
-    await get().refreshQuery();
+  extractArchivePaths: async (paths, intoSubfolder, password) => {
+    if (paths.length === 0) return true;
+    try {
+      await fileExtractArchives(paths, intoSubfolder, password);
+      set({ pendingExtractPassword: null });
+      await get().refreshFolders();
+      await get().refreshQuery();
+      return true;
+    } catch (err) {
+      const msg = String(err);
+      const marker = msg.includes("ARCHIVE_WRONG_PASSWORD::")
+        ? "ARCHIVE_WRONG_PASSWORD::"
+        : msg.includes("ARCHIVE_PASSWORD_REQUIRED::")
+          ? "ARCHIVE_PASSWORD_REQUIRED::"
+          : null;
+      if (marker) {
+        const failedPath = msg.split(marker)[1]?.trim() || paths[0];
+        const idx = paths.findIndex(
+          (p) => p.toLowerCase() === failedPath.toLowerCase(),
+        );
+        const remaining = idx >= 0 ? paths.slice(idx) : paths;
+        const archiveName = failedPath.split(/[\\/]/).pop() || failedPath;
+        await get().refreshFolders();
+        await get().refreshQuery();
+        set({
+          pendingExtractPassword: {
+            paths: remaining,
+            intoSubfolder,
+            archiveName,
+            wrongPassword: marker === "ARCHIVE_WRONG_PASSWORD::",
+          },
+        });
+        return false;
+      }
+      if (msg.includes("ARCHIVE_PASSWORD_UNSUPPORTED::")) {
+        throw new Error("ARCHIVE_PASSWORD_UNSUPPORTED");
+      }
+      throw err;
+    }
   },
 
   moveOrCopyPaths: async (sourcePaths, targetDir, isMove) => {

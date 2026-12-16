@@ -263,7 +263,8 @@ function MainApp() {
         gState.confirmDelete !== null ||
         gState.folderPicker !== null ||
         gState.pendingFolderDrop !== null ||
-        gState.pendingConflict !== null
+        gState.pendingConflict !== null ||
+        gState.pendingExtractPassword !== null
       ) {
         return;
       }
@@ -618,7 +619,8 @@ export function App() {
         gState.confirmDelete !== null ||
         gState.folderPicker !== null ||
         gState.pendingFolderDrop !== null ||
-        gState.pendingConflict !== null;
+        gState.pendingConflict !== null ||
+        gState.pendingExtractPassword !== null;
 
       e.preventDefault();
       if (!isF5 || isViewerWindow || modalOrViewerOpen) {

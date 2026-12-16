@@ -298,6 +298,7 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
         g.confirmDelete !== null ||
         g.pendingFolderDrop !== null ||
         g.pendingConflict !== null ||
+        g.pendingExtractPassword !== null ||
         g.folderPicker !== null ||
         useAppStore.getState().settingsOpen
       ) {

@@ -4,6 +4,13 @@ Mọi thay đổi đáng chú ý của **GalleryPC** được ghi nhận tại �
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-16
+
+### Added & Fixed
+- **Hỗ trợ giải nén tệp nén đặt mật khẩu & tên Unicode (`???`) cho `.rar` / `.zip` / `.7z`** ([file_ops/mod.rs](src-tauri/src/file_ops/mod.rs), [commands/mod.rs](src-tauri/src/commands/mod.rs), [tauri.ts](src/lib/tauri.ts), [galleryStore.ts](src/stores/galleryStore.ts), [ActionModals.tsx](src/features/dialogs/ActionModals.tsx), [ContextMenu.tsx](src/features/gallery/ContextMenu.tsx), [vi.ts](src/i18n/vi.ts), [en.ts](src/i18n/en.ts)):
+  - Tự động ưu tiên `UnRAR.exe` / `7z.exe` / `NanaZipC.exe` / `WinRAR.exe` (và đọc qua stdin cho `tar.exe` fallback) để xử lý đúng tên tệp Unicode tiếng Trung/Nhật/Hàn/Việt và không bị lỗi `???`.
+  - Khi tệp nén đặt mật khẩu, bật hộp thoại nhập mật khẩu ngay trong GalleryPC (`Extract` / hiện ẩn mật khẩu / báo nhập lại ngay khi sai mật khẩu).
+
 ### Docs
 - Bổ sung bộ 4 ảnh chụp màn hình HiDPI (`2048 × 1600` px, định dạng `.webp`) vào `docs/screenshots/` và hiển thị dạng lưới 2×2 ngay đầu [README.md](README.md).
 - Bổ sung nút badge và liên kết tải trực tiếp [GalleryPC trên Microsoft Store](https://apps.microsoft.com/detail/9MWL82VKLXT4) vào đầu [README.md](README.md), đưa phần **English** lên trước **Tiếng Việt**.

@@ -454,10 +454,137 @@ pub fn copy_or_move_items_with_pairs(
     Ok(results)
 }
 
+#[derive(Debug, Clone)]
+enum ArchiveTool {
+    UnRar(PathBuf),
+    SevenZip(PathBuf),
+    WinRar(PathBuf),
+    Tar,
+}
+
+fn find_executable(candidates: &[PathBuf], path_names: &[&str]) -> Option<PathBuf> {
+    for p in candidates {
+        if p.is_file() {
+            return Some(p.clone());
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in path_names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pick_archive_tool(ext_lower: &str) -> ArchiveTool {
+    let mut unrar_candidates = vec![
+        PathBuf::from(r"C:\Program Files\WinRAR\UnRAR.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\WinRAR\UnRAR.exe"),
+    ];
+    let mut seven_zip_candidates = vec![
+        PathBuf::from(r"C:\Program Files\7-Zip\7z.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\7-Zip\7z.exe"),
+        PathBuf::from(r"C:\Program Files\NanaZip\NanaZipC.exe"),
+    ];
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        seven_zip_candidates.push(
+            PathBuf::from(local_app_data)
+                .join("Microsoft")
+                .join("WindowsApps")
+                .join("NanaZipC.exe"),
+        );
+    }
+    let mut winrar_candidates = vec![
+        PathBuf::from(r"C:\Program Files\WinRAR\WinRAR.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\WinRAR\WinRAR.exe"),
+    ];
+
+    if ext_lower == "rar" {
+        if let Some(p) = find_executable(&unrar_candidates.drain(..).collect::<Vec<_>>(), &["UnRAR.exe", "unrar.exe"]) {
+            return ArchiveTool::UnRar(p);
+        }
+        if let Some(p) = find_executable(&seven_zip_candidates, &["7z.exe", "NanaZipC.exe"]) {
+            return ArchiveTool::SevenZip(p);
+        }
+        if let Some(p) = find_executable(&winrar_candidates.drain(..).collect::<Vec<_>>(), &["WinRAR.exe", "winrar.exe"]) {
+            return ArchiveTool::WinRar(p);
+        }
+        return ArchiveTool::Tar;
+    }
+
+    if let Some(p) = find_executable(&seven_zip_candidates, &["7z.exe", "NanaZipC.exe"]) {
+        return ArchiveTool::SevenZip(p);
+    }
+    if let Some(p) = find_executable(&winrar_candidates, &["WinRAR.exe", "winrar.exe"]) {
+        return ArchiveTool::WinRar(p);
+    }
+    ArchiveTool::Tar
+}
+
+fn classify_archive_failure(
+    tool: &ArchiveTool,
+    exit_code: Option<i32>,
+    combined_output: &str,
+    had_password: bool,
+) -> Option<&'static str> {
+    let lower = combined_output.to_ascii_lowercase();
+    let is_pw_err = match tool {
+        ArchiveTool::UnRar(_) => {
+            exit_code == Some(11)
+                || lower.contains("password")
+                || lower.contains("encrypted")
+                || (had_password && exit_code == Some(3))
+        }
+        ArchiveTool::WinRar(_) => {
+            exit_code == Some(11)
+                || exit_code == Some(10)
+                || lower.contains("password")
+                || lower.contains("encrypted")
+                || (had_password && exit_code == Some(3))
+        }
+        ArchiveTool::SevenZip(_) => {
+            lower.contains("wrong password")
+                || lower.contains("encrypted")
+                || lower.contains("password")
+        }
+        ArchiveTool::Tar => {
+            if lower.contains("passphrase")
+                || lower.contains("encrypted")
+                || lower.contains("password")
+            {
+                return Some("ARCHIVE_PASSWORD_UNSUPPORTED");
+            }
+            false
+        }
+    };
+    if !is_pw_err {
+        return None;
+    }
+    Some(if had_password {
+        "ARCHIVE_WRONG_PASSWORD"
+    } else {
+        "ARCHIVE_PASSWORD_REQUIRED"
+    })
+}
+
 pub fn extract_archives(
     archive_paths: &[String],
     into_subfolder: bool,
 ) -> Result<Vec<String>, String> {
+    extract_archives_with_password(archive_paths, into_subfolder, None)
+}
+
+pub fn extract_archives_with_password(
+    archive_paths: &[String],
+    into_subfolder: bool,
+    password: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let active_pw = password.filter(|p| !p.is_empty());
     let mut destinations = Vec::new();
     for raw in archive_paths {
         let src = Path::new(raw);
@@ -482,8 +609,80 @@ pub fn extract_archives(
             parent.to_path_buf()
         };
 
-        let mut cmd = std::process::Command::new("tar.exe");
-        cmd.arg("-xf").arg(src).arg("-C").arg(&dest_dir);
+        let ext_lower = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let tool = pick_archive_tool(&ext_lower);
+
+        let mut cmd = match &tool {
+            ArchiveTool::UnRar(exe) => {
+                let mut c = std::process::Command::new(exe);
+                let pw_arg = match active_pw {
+                    Some(pw) => format!("-p{pw}"),
+                    None => "-p-".to_string(),
+                };
+                let mut dst = dest_dir.to_string_lossy().into_owned();
+                if !dst.ends_with(['\\', '/']) {
+                    dst.push(std::path::MAIN_SEPARATOR);
+                }
+                c.args(["x", "-y", "-o+", "-idq"])
+                    .arg(pw_arg)
+                    .arg("--")
+                    .arg(src)
+                    .arg(dst);
+                c
+            }
+            ArchiveTool::WinRar(exe) => {
+                let mut c = std::process::Command::new(exe);
+                let pw_arg = match active_pw {
+                    Some(pw) => format!("-p{pw}"),
+                    None => "-p-".to_string(),
+                };
+                let mut dst = dest_dir.to_string_lossy().into_owned();
+                if !dst.ends_with(['\\', '/']) {
+                    dst.push(std::path::MAIN_SEPARATOR);
+                }
+                c.args(["x", "-ibck", "-inul", "-y", "-o+"])
+                    .arg(pw_arg)
+                    .arg("--")
+                    .arg(src)
+                    .arg(dst);
+                c
+            }
+            ArchiveTool::SevenZip(exe) => {
+                let mut c = std::process::Command::new(exe);
+                let pw_arg = match active_pw {
+                    Some(pw) => format!("-p{pw}"),
+                    None => "-p".to_string(),
+                };
+                c.args(["x", "-y", "-bd", "-bb0"])
+                    .arg(pw_arg)
+                    .arg(format!("-o{}", dest_dir.display()))
+                    .arg("--")
+                    .arg(src);
+                c
+            }
+            ArchiveTool::Tar => {
+                // Stream file handle on stdin so Windows tar.exe avoids ANSI mangling ('???') on Unicode paths
+                let file = match fs::File::open(src) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        if created_target_dir {
+                            let _ = fs::remove_dir_all(&dest_dir);
+                        }
+                        return Err(format!("Failed to open {}: {e}", src.display()));
+                    }
+                };
+                let mut c = std::process::Command::new("tar.exe");
+                c.args(["-xf", "-"])
+                    .current_dir(&dest_dir)
+                    .stdin(std::process::Stdio::from(file));
+                c
+            }
+        };
+
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -494,20 +693,32 @@ pub fn extract_archives(
             Ok(out) => out,
             Err(e) => {
                 if created_target_dir {
-                    let _ = fs::remove_dir(&dest_dir);
+                    let _ = fs::remove_dir_all(&dest_dir);
                 }
-                return Err(format!("Failed to run tar.exe: {e}"));
+                return Err(format!("Failed to run archive extractor: {e}"));
             }
         };
         if !output.status.success() {
             if created_target_dir {
-                let _ = fs::remove_dir(&dest_dir);
+                let _ = fs::remove_dir_all(&dest_dir);
             }
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(if stderr.is_empty() {
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let combined = match (stderr.is_empty(), stdout.is_empty()) {
+                (false, false) => format!("{stderr}\n{stdout}"),
+                (false, true) => stderr,
+                (true, false) => stdout,
+                (true, true) => String::new(),
+            };
+            if let Some(code) =
+                classify_archive_failure(&tool, output.status.code(), &combined, active_pw.is_some())
+            {
+                return Err(format!("{code}::{}", src.display()));
+            }
+            return Err(if combined.is_empty() {
                 format!("Failed to extract {}", src.display())
             } else {
-                stderr
+                combined
             });
         }
         destinations.push(dest_dir.to_string_lossy().into_owned());
@@ -991,6 +1202,70 @@ mod tests {
         cleanup_staged_files(&[conflict.source_path, saved_path.clone()]);
         assert!(!stage_dir.exists());
         assert!(Path::new(&saved_path).exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_archive_password_error_classification_and_unicode_zip_extract() {
+        let unrar = ArchiveTool::UnRar(PathBuf::from("UnRAR.exe"));
+        assert_eq!(
+            classify_archive_failure(&unrar, Some(11), "", false),
+            Some("ARCHIVE_PASSWORD_REQUIRED")
+        );
+        assert_eq!(
+            classify_archive_failure(&unrar, Some(11), "The specified password is incorrect.", true),
+            Some("ARCHIVE_WRONG_PASSWORD")
+        );
+        let winrar = ArchiveTool::WinRar(PathBuf::from("WinRAR.exe"));
+        assert_eq!(
+            classify_archive_failure(&winrar, Some(10), "", false),
+            Some("ARCHIVE_PASSWORD_REQUIRED")
+        );
+        assert_eq!(
+            classify_archive_failure(&winrar, Some(10), "", true),
+            Some("ARCHIVE_WRONG_PASSWORD")
+        );
+        let sevenz = ArchiveTool::SevenZip(PathBuf::from("7z.exe"));
+        assert_eq!(
+            classify_archive_failure(&sevenz, Some(2), "ERROR: Wrong password?", false),
+            Some("ARCHIVE_PASSWORD_REQUIRED")
+        );
+        assert_eq!(
+            classify_archive_failure(&sevenz, Some(2), "ERROR: Wrong password?", true),
+            Some("ARCHIVE_WRONG_PASSWORD")
+        );
+        assert_eq!(
+            classify_archive_failure(&ArchiveTool::Tar, Some(1), "tar.exe: Passphrase required", false),
+            Some("ARCHIVE_PASSWORD_UNSUPPORTED")
+        );
+
+        // Create a valid ZIP via tar.exe and rename it to a CJK + Vietnamese Unicode filename
+        let root = make_temp_dir("unicode_zip");
+        let src_file = root.join("ok.txt");
+        fs::write(&src_file, b"hi").unwrap();
+        let ascii_zip = root.join("ascii.zip");
+        let mut create_cmd = std::process::Command::new("tar.exe");
+        create_cmd
+            .arg("-a")
+            .arg("-cf")
+            .arg(&ascii_zip)
+            .arg("-C")
+            .arg(&root)
+            .arg("ok.txt");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            create_cmd.creation_flags(0x08000000);
+        }
+        assert!(create_cmd.status().expect("tar.exe create zip").success());
+
+        let zip_path = root.join("测试_Ảnh_ảnh.zip");
+        fs::rename(&ascii_zip, &zip_path).unwrap();
+
+        let dests = extract_archives(&[zip_path.to_string_lossy().into_owned()], true).unwrap();
+        assert_eq!(dests.len(), 1);
+        assert_eq!(fs::read(Path::new(&dests[0]).join("ok.txt")).unwrap(), b"hi");
 
         let _ = fs::remove_dir_all(&root);
     }

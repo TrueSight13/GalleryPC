@@ -178,6 +178,13 @@ export const en = {
     pasteTargetTitle: "Choose destination folder to paste",
     moveTargetTitle: "Choose destination folder to move",
     chooseSubfolderHint: "Select one of your added folders below:",
+    extractPasswordTitle: "Enter archive password",
+    extractPasswordLabel: "Password",
+    extractPasswordPlaceholder: "Enter archive password...",
+    extractPasswordBtn: "Extract",
+    extractWrongPassword: "Incorrect password, please try again.",
+    extractPasswordNeedsTool:
+      "Password-protected archives require WinRAR, 7-Zip, or NanaZip installed.",
     addFolderTitle: "Add Folder",
     addFolderTabThisPc: "Add to This PC",
     addFolderTabTemp: "Temporary Folder",

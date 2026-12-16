@@ -369,9 +369,14 @@ export async function winRegisterDefaultApp(): Promise<void> {
 export async function fileExtractArchives(
   paths: string[],
   intoSubfolder: boolean,
+  password?: string | null,
 ): Promise<string[]> {
   if (!isTauriEnv() || paths.length === 0) return [];
-  return invoke<string[]>("file_extract_archives", { paths, intoSubfolder });
+  return invoke<string[]>("file_extract_archives", {
+    paths,
+    intoSubfolder,
+    password: password ?? null,
+  });
 }
 
 export type WebSaveResult =

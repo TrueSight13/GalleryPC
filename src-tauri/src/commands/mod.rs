@@ -643,13 +643,15 @@ pub fn file_cleanup_staged(paths: Vec<String>) {
 pub async fn file_extract_archives(
     paths: Vec<String>,
     into_subfolder: bool,
+    password: Option<String>,
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<Vec<String>, String> {
     let db_path = state.db_path.clone();
     let app_clone = app.clone();
     let dests = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<String>, String> {
-        let dests = file_ops::extract_archives(&paths, into_subfolder)?;
+        let dests =
+            file_ops::extract_archives_with_password(&paths, into_subfolder, password.as_deref())?;
         let mut affected = paths;
         affected.extend(dests.iter().cloned());
         rescan_affected_roots_by_path(&db_path, &app_clone, &affected)?;

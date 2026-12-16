@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Folder, ShieldCheck, Trash2, X } from "lucide-react";
+import {
+  AlertTriangle,
+  Eye,
+  EyeOff,
+  Folder,
+  Lock,
+  ShieldCheck,
+  Trash2,
+  X,
+} from "lucide-react";
 import { useT } from "@/i18n";
 import { useGalleryStore } from "@/stores/galleryStore";
 
@@ -23,6 +32,12 @@ export function ActionModals() {
   const setConfirmDelete = useGalleryStore((s) => s.setConfirmDelete);
   const folderPicker = useGalleryStore((s) => s.folderPicker);
   const setFolderPicker = useGalleryStore((s) => s.setFolderPicker);
+  const pendingExtractPassword = useGalleryStore(
+    (s) => s.pendingExtractPassword,
+  );
+  const setPendingExtractPassword = useGalleryStore(
+    (s) => s.setPendingExtractPassword,
+  );
 
   const renamePath = useGalleryStore((s) => s.renamePath);
   const createFolderIn = useGalleryStore((s) => s.createFolderIn);
@@ -31,11 +46,16 @@ export function ActionModals() {
   const clearSelection = useGalleryStore((s) => s.clearSelection);
   const pasteInto = useGalleryStore((s) => s.pasteInto);
   const moveOrCopyPaths = useGalleryStore((s) => s.moveOrCopyPaths);
+  const extractArchivePaths = useGalleryStore((s) => s.extractArchivePaths);
   const showToast = useGalleryStore((s) => s.showToast);
 
   const [nameInput, setNameInput] = useState("");
   const [folderInput, setFolderInput] = useState("");
+  const [extractPw, setExtractPw] = useState("");
+  const [showExtractPw, setShowExtractPw] = useState(false);
+  const [extractBusy, setExtractBusy] = useState(false);
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const extractPwInputRef = useRef<HTMLInputElement>(null);
   const confirmBusyRef = useRef(false);
 
   const handleConfirmDelete = useCallback(async () => {
@@ -92,11 +112,23 @@ export function ActionModals() {
   }, [newFolderParent]);
 
   useEffect(() => {
+    if (!pendingExtractPassword) return;
+    setExtractPw("");
+    setShowExtractPw(false);
+    setExtractBusy(false);
+    const id = window.requestAnimationFrame(() => {
+      extractPwInputRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [pendingExtractPassword]);
+
+  useEffect(() => {
     if (
       !renameTarget &&
       !newFolderParent &&
       !confirmDelete &&
-      !folderPicker
+      !folderPicker &&
+      !pendingExtractPassword
     ) {
       return;
     }
@@ -109,18 +141,22 @@ export function ActionModals() {
         else if (newFolderParent) setNewFolderParent(null);
         else if (confirmDelete) setConfirmDelete(null);
         else if (folderPicker) setFolderPicker(null);
+        else if (pendingExtractPassword && !extractBusy) {
+          setPendingExtractPassword(null);
+        }
         return;
       }
       if (
         e.altKey &&
         e.key === "ArrowLeft" &&
-        (renameTarget || confirmDelete)
+        (renameTarget || confirmDelete || (pendingExtractPassword && !extractBusy))
       ) {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
         if (renameTarget) setRenameTarget(null);
         else if (confirmDelete) setConfirmDelete(null);
+        else if (pendingExtractPassword) setPendingExtractPassword(null);
         return;
       }
       if (
@@ -129,7 +165,8 @@ export function ActionModals() {
         confirmDelete.kind !== "permanent" &&
         !renameTarget &&
         !newFolderParent &&
-        !folderPicker
+        !folderPicker &&
+        !pendingExtractPassword
       ) {
         e.preventDefault();
         e.stopPropagation();
@@ -137,19 +174,22 @@ export function ActionModals() {
       }
     };
     const onMouseDown = (e: MouseEvent) => {
-      if (e.button === 3 && (renameTarget || confirmDelete)) {
+      if (e.button === 3 && (renameTarget || confirmDelete || pendingExtractPassword)) {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
       }
     };
     const onMouseUp = (e: MouseEvent) => {
-      if (e.button === 3 && (renameTarget || confirmDelete)) {
+      if (e.button === 3 && (renameTarget || confirmDelete || pendingExtractPassword)) {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
         if (renameTarget) setRenameTarget(null);
         else if (confirmDelete) setConfirmDelete(null);
+        else if (pendingExtractPassword && !extractBusy) {
+          setPendingExtractPassword(null);
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
@@ -165,10 +205,13 @@ export function ActionModals() {
     newFolderParent,
     confirmDelete,
     folderPicker,
+    pendingExtractPassword,
+    extractBusy,
     setRenameTarget,
     setNewFolderParent,
     setConfirmDelete,
     setFolderPicker,
+    setPendingExtractPassword,
     handleConfirmDelete,
   ]);
 
@@ -547,6 +590,121 @@ export function ActionModals() {
               ))}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Password Prompt for Encrypted Archives */}
+      {pendingExtractPassword && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+          onClick={() => {
+            if (!extractBusy) setPendingExtractPassword(null);
+          }}
+        >
+          <form
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (extractBusy || !extractPw) return;
+              setExtractBusy(true);
+              const req = pendingExtractPassword;
+              try {
+                const ok = await extractArchivePaths(
+                  req.paths,
+                  req.intoSubfolder,
+                  extractPw,
+                );
+                if (ok) {
+                  showToast(
+                    t.toasts.extracted.replace(
+                      "{count}",
+                      String(req.paths.length),
+                    ),
+                  );
+                }
+              } catch (err) {
+                setPendingExtractPassword(null);
+                showToast(String(err), "error");
+              } finally {
+                setExtractBusy(false);
+              }
+            }}
+            className="w-full max-w-md rounded-3xl border border-neutral-200 bg-white p-6 shadow-2xl dark:border-[#3D3D3D] dark:bg-[#2B2B2B]"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl bg-[#0072DE]/12 text-[#0072DE] dark:bg-blue-500/20 dark:text-blue-400">
+                  <Lock className="h-4 w-4" />
+                </div>
+                <h3 className="text-base font-semibold text-neutral-900 dark:text-neutral-100">
+                  {t.dialogs.extractPasswordTitle}
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={extractBusy}
+                onClick={() => setPendingExtractPassword(null)}
+                className="rounded-xl p-1.5 text-neutral-500 hover:bg-neutral-100 disabled:opacity-40 dark:hover:bg-neutral-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-3 truncate rounded-xl bg-neutral-100 px-3 py-1.5 font-mono text-[11px] text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300">
+              {pendingExtractPassword.archiveName}
+            </div>
+
+            <label className="mt-3 block text-xs font-medium text-neutral-700 dark:text-neutral-300">
+              {t.dialogs.extractPasswordLabel}
+            </label>
+            <div className="relative mt-1.5">
+              <input
+                ref={extractPwInputRef}
+                type={showExtractPw ? "text" : "password"}
+                value={extractPw}
+                disabled={extractBusy}
+                onChange={(e) => setExtractPw(e.target.value)}
+                placeholder={t.dialogs.extractPasswordPlaceholder}
+                className="w-full rounded-xl border border-neutral-300 bg-neutral-50 py-2 pl-3 pr-9 text-sm text-neutral-900 focus:border-[#0072DE] focus:outline-none dark:border-[#3D3D3D] dark:bg-[#202020] dark:text-neutral-100"
+              />
+              <button
+                type="button"
+                tabIndex={-1}
+                onClick={() => setShowExtractPw((v) => !v)}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-lg p-1 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+              >
+                {showExtractPw ? (
+                  <EyeOff className="h-4 w-4" />
+                ) : (
+                  <Eye className="h-4 w-4" />
+                )}
+              </button>
+            </div>
+
+            {pendingExtractPassword.wrongPassword && (
+              <p className="mt-2 text-xs font-medium text-rose-600 dark:text-rose-400">
+                {t.dialogs.extractWrongPassword}
+              </p>
+            )}
+
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={extractBusy}
+                onClick={() => setPendingExtractPassword(null)}
+                className="rounded-xl bg-neutral-200 px-4 py-2 text-xs font-medium text-neutral-800 hover:bg-neutral-300 disabled:opacity-40 dark:bg-neutral-800 dark:text-neutral-200 dark:hover:bg-neutral-700"
+              >
+                {t.dialogs.cancel}
+              </button>
+              <button
+                type="submit"
+                disabled={extractBusy || !extractPw}
+                className="rounded-xl bg-[#0072DE] px-4 py-2 text-xs font-medium text-white hover:bg-[#0064C4] disabled:opacity-45"
+              >
+                {extractBusy ? "..." : t.dialogs.extractPasswordBtn}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </>

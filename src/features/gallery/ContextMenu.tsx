@@ -490,15 +490,23 @@ export function ContextMenu() {
                   ),
                 );
                 try {
-                  await extractArchivePaths(archiveTargets, false);
-                  showToast(
-                    t.toasts.extracted.replace(
-                      "{count}",
-                      String(archiveTargets.length),
-                    ),
-                  );
+                  const ok = await extractArchivePaths(archiveTargets, false);
+                  if (ok) {
+                    showToast(
+                      t.toasts.extracted.replace(
+                        "{count}",
+                        String(archiveTargets.length),
+                      ),
+                    );
+                  }
                 } catch (err) {
-                  showToast(String(err), "error");
+                  const msg = String(err);
+                  showToast(
+                    msg.includes("ARCHIVE_PASSWORD_UNSUPPORTED")
+                      ? t.dialogs.extractPasswordNeedsTool
+                      : msg,
+                    "error",
+                  );
                 }
               })
             }
@@ -519,15 +527,23 @@ export function ContextMenu() {
                   ),
                 );
                 try {
-                  await extractArchivePaths(archiveTargets, true);
-                  showToast(
-                    t.toasts.extracted.replace(
-                      "{count}",
-                      String(archiveTargets.length),
-                    ),
-                  );
+                  const ok = await extractArchivePaths(archiveTargets, true);
+                  if (ok) {
+                    showToast(
+                      t.toasts.extracted.replace(
+                        "{count}",
+                        String(archiveTargets.length),
+                      ),
+                    );
+                  }
                 } catch (err) {
-                  showToast(String(err), "error");
+                  const msg = String(err);
+                  showToast(
+                    msg.includes("ARCHIVE_PASSWORD_UNSUPPORTED")
+                      ? t.dialogs.extractPasswordNeedsTool
+                      : msg,
+                    "error",
+                  );
                 }
               })
             }
