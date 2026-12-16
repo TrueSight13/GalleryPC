@@ -162,6 +162,7 @@ interface GalleryState {
   pendingConflict: PendingConflictBatch | null;
   pendingExtractPassword: PendingExtractPassword | null;
   nativeDropTargetPath: string | null;
+  nativeDropTargetZone: "pin" | "tree" | "grid" | null;
   nativeDropTargetTabId: string | null;
   nativePinDropOver: boolean;
   folderDrag: FolderDragState | null;
@@ -223,7 +224,10 @@ interface GalleryState {
     batch: PendingConflictBatch,
     resolutions: Record<string, ConflictResolutionChoice>,
   ) => Promise<number>;
-  setNativeDropTargetPath: (path: string | null) => void;
+  setNativeDropTargetPath: (
+    path: string | null,
+    zone?: "pin" | "tree" | "grid" | null,
+  ) => void;
   setNativeDropTargetTabId: (tabId: string | null) => void;
   setNativePinDropOver: (active: boolean) => void;
   setFolderDrag: (drag: FolderDragState | null) => void;
@@ -297,6 +301,7 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
   pendingConflict: null,
   pendingExtractPassword: null,
   nativeDropTargetPath: null,
+  nativeDropTargetZone: null,
   nativeDropTargetTabId: null,
   nativePinDropOver: false,
   folderDrag: null,
@@ -986,7 +991,11 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
       }
     }
   },
-  setNativeDropTargetPath: (nativeDropTargetPath) => set({ nativeDropTargetPath }),
+  setNativeDropTargetPath: (nativeDropTargetPath, zone) =>
+    set({
+      nativeDropTargetPath,
+      nativeDropTargetZone: nativeDropTargetPath ? (zone ?? null) : null,
+    }),
   setNativeDropTargetTabId: (nativeDropTargetTabId) =>
     set({ nativeDropTargetTabId }),
   setNativePinDropOver: (nativePinDropOver) => set({ nativePinDropOver }),

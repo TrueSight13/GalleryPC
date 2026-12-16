@@ -122,6 +122,7 @@ export function useExternalDragDrop(): boolean {
   const ctrlPressedRef = useRef(false);
   const shiftPressedRef = useRef(false);
   const internalDragActiveRef = useRef(false);
+  const internalDragHasFolderRef = useRef(false);
 
   const refreshFolders = useGalleryStore((s) => s.refreshFolders);
   const refreshQuery = useGalleryStore((s) => s.refreshQuery);
@@ -139,6 +140,7 @@ export function useExternalDragDrop(): boolean {
     let unlistenDrop: (() => void) | undefined;
     let tabHoverTimer: number | null = null;
     let tabHoverId: string | null = null;
+    let pinHoverTimer: number | null = null;
 
     const clearTabHover = () => {
       if (tabHoverTimer !== null) {
@@ -147,6 +149,13 @@ export function useExternalDragDrop(): boolean {
       }
       tabHoverId = null;
       setNativeDropTargetTabId(null);
+    };
+
+    const clearPinHover = () => {
+      if (pinHoverTimer !== null) {
+        window.clearTimeout(pinHoverTimer);
+        pinHoverTimer = null;
+      }
     };
 
     const onModifierKey = (e: KeyboardEvent) => {
@@ -159,9 +168,15 @@ export function useExternalDragDrop(): boolean {
     };
     const onNativeDragStart = () => {
       internalDragActiveRef.current = true;
+      const { selectedPaths, subfolders } = useGalleryStore.getState();
+      const subSet = new Set(subfolders.map((sf) => sf.path.toLowerCase()));
+      internalDragHasFolderRef.current = [...selectedPaths].some((p) =>
+        subSet.has(p.toLowerCase()),
+      );
     };
     const onNativeDragEnd = () => {
       internalDragActiveRef.current = false;
+      internalDragHasFolderRef.current = false;
       setNativeDropTargetPath(null);
       setNativePinDropOver(false);
       setExternalDragOver(false);
@@ -349,23 +364,58 @@ export function useExternalDragDrop(): boolean {
           "[data-drop-folder-path]",
           "data-drop-folder-path",
         );
-        const pinOver =
+        const folderZone = !folderTarget
+          ? null
+          : findDropAttributeAt(
+                { x: payload.x, y: payload.y },
+                "[data-pin-item-path]",
+              ) !== null
+            ? "pin"
+            : findDropAttributeAt(
+                  { x: payload.x, y: payload.y },
+                  "[data-subfolder-path]",
+                ) !== null
+              ? "grid"
+              : "tree";
+        const overPinZone =
           !folderTarget &&
           findDropAttributeAt(
             { x: payload.x, y: payload.y },
             "[data-pin-drop-zone]",
           ) !== null;
-        setNativeDropTargetPath(folderTarget);
-        setNativePinDropOver(pinOver);
+        const canPinZoneHighlight =
+          payload.source === "files" &&
+          (!internalDragActiveRef.current || internalDragHasFolderRef.current);
+
+        setNativeDropTargetPath(folderTarget, folderZone);
+        setNativePinDropOver(overPinZone && canPinZoneHighlight);
+
+        const appSnap = useAppStore.getState();
+        if (
+          overPinZone &&
+          !appSnap.sidebarPinOpen &&
+          appSnap.pinnedFolders.length > 0
+        ) {
+          if (pinHoverTimer === null) {
+            pinHoverTimer = window.setTimeout(() => {
+              pinHoverTimer = null;
+              useAppStore.getState().setSidebarPinOpen(true);
+            }, 350);
+          }
+        } else {
+          clearPinHover();
+        }
+
         setExternalDragOver(
           !internalDragActiveRef.current &&
             !hoveredTabId &&
             !folderTarget &&
-            !pinOver &&
+            !overPinZone &&
             payload.source === "files",
         );
       } else if (payload.type === "leave") {
         clearTabHover();
+        clearPinHover();
         setExternalDragOver(false);
         setNativeDropTargetPath(null);
         setNativePinDropOver(false);
@@ -376,6 +426,7 @@ export function useExternalDragDrop(): boolean {
           "data-tab-id",
         );
         clearTabHover();
+        clearPinHover();
         setExternalDragOver(false);
         setNativeDropTargetPath(null);
         setNativePinDropOver(false);
@@ -487,6 +538,7 @@ export function useExternalDragDrop(): boolean {
         });
       } else if (payload.type === "dropBrowser") {
         clearTabHover();
+        clearPinHover();
         setExternalDragOver(false);
         setNativeDropTargetPath(null);
         const folderTarget = findDropAttributeAt(
@@ -519,6 +571,7 @@ export function useExternalDragDrop(): boolean {
 
     return () => {
       clearTabHover();
+      clearPinHover();
       window.removeEventListener("keydown", onModifierKey);
       window.removeEventListener("keyup", onModifierKey);
       window.removeEventListener("blur", onBlur);

@@ -4,6 +4,12 @@ Mọi thay đổi đáng chú ý của **GalleryPC** được ghi nhận tại �
 
 ## [Unreleased]
 
+## [1.7.2] - 2026-12-17
+
+### Improved
+- **Hoàn thiện phản hồi kéo thả ảnh/tệp vào mục `Pin` ở Sidebar** ([Sidebar.tsx](src/features/sidebar/Sidebar.tsx), [GalleryView.tsx](src/features/gallery/GalleryView.tsx), [galleryStore.ts](src/stores/galleryStore.ts), [useExternalDragDrop.ts](src/hooks/useExternalDragDrop.ts)):
+  - Hiển thị viền xanh highlight (`bg-blue-500/20 ring-1 ring-blue-500`) tách biệt theo từng vùng đang trỏ tới (chỉ sáng mục `Pin` khi rê lên `Pin`, không sáng trùng bên `Albums / This PC` hay lưới), tự động bung mục `Pin` sau `350ms` nếu đang gập đóng khi kéo ngang qua tiêu đề `Pin`, và không làm sáng nhầm khung `Pin` khi chỉ kéo ảnh/tệp lẻ.
+
 ## [1.7.1] - 2026-12-16
 
 ### Optimized

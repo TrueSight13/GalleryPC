@@ -99,6 +99,7 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
   const toggleFavoritePaths = useGalleryStore((s) => s.toggleFavoritePaths);
   const moveOrCopyPaths = useGalleryStore((s) => s.moveOrCopyPaths);
   const nativeDropTargetPath = useGalleryStore((s) => s.nativeDropTargetPath);
+  const nativeDropTargetZone = useGalleryStore((s) => s.nativeDropTargetZone);
   const folderDragSource = useGalleryStore(
     (s) => s.folderDrag?.sourcePath ?? null,
   );
@@ -1037,7 +1038,8 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
                         folderDragSource?.toLowerCase() === subLower;
                       const isDropTarget =
                         dragOverFolderPath?.toLowerCase() === subLower ||
-                        nativeDropTargetPath?.toLowerCase() === subLower;
+                        (nativeDropTargetZone === "grid" &&
+                          nativeDropTargetPath?.toLowerCase() === subLower);
                       return (
                         <div
                           key={sub.path}

@@ -70,7 +70,9 @@ const FolderTreeNode = memo(function FolderTreeNode({
   const effectiveExpanded = isExpanded && !suppressChildren;
   const childrenRaw = useGalleryStore((s) => s.folderChildren[path]);
   const isNativeDropOver = useGalleryStore(
-    (s) => s.nativeDropTargetPath?.toLowerCase() === pathLower,
+    (s) =>
+      s.nativeDropTargetZone === "tree" &&
+      s.nativeDropTargetPath?.toLowerCase() === pathLower,
   );
   const isPointerDraggingSelf = useGalleryStore(
     (s) => s.folderDrag?.sourcePath.toLowerCase() === pathLower,
@@ -289,6 +291,12 @@ export function Sidebar({ onAddFolderClick }: SidebarProps) {
     (s) => s.commitThisPcFolderOrder,
   );
   const setContextMenu = useGalleryStore((s) => s.setContextMenu);
+  const nativeDropTargetPath = useGalleryStore(
+    (s) => s.nativeDropTargetPath,
+  );
+  const nativeDropTargetZone = useGalleryStore(
+    (s) => s.nativeDropTargetZone,
+  );
   const isPinZoneOver = useGalleryStore(
     (s) =>
       s.folderDrag?.hoverTarget?.kind === "pin-zone" || s.nativePinDropOver,
@@ -722,6 +730,9 @@ export function Sidebar({ onAddFolderClick }: SidebarProps) {
                 ) : (
                   pinnedFolders.map((pin) => {
                     const pinLower = pin.path.toLowerCase();
+                    const isPinNativeDropOver =
+                      nativeDropTargetZone === "pin" &&
+                      nativeDropTargetPath?.toLowerCase() === pinLower;
                     const isPinSelected =
                       activeNav === "folder" &&
                       activeFolderPath?.toLowerCase() === pinLower;
@@ -764,7 +775,11 @@ export function Sidebar({ onAddFolderClick }: SidebarProps) {
                             },
                           });
                         }}
-                        title={pin.path}
+                        title={
+                          isPinNativeDropOver
+                            ? t.sidebar.dropToMoveHint
+                            : pin.path
+                        }
                         style={
                           isPinLiveDragging
                             ? { transform: `translateY(${liveReorder.dy}px)` }
@@ -774,11 +789,13 @@ export function Sidebar({ onAddFolderClick }: SidebarProps) {
                           isPinLiveDragging
                             ? "z-20 bg-white/95 font-medium text-neutral-900 shadow-md ring-1 ring-[#0072DE]/40 dark:bg-[#323232] dark:text-white"
                             : `transition ${
-                                isPinSelected
-                                  ? "bg-[#E4E4E4] font-medium text-neutral-900 dark:bg-[#383838] dark:text-white"
-                                  : isAnyFolderDragging
-                                    ? "text-neutral-700 dark:text-neutral-300"
-                                    : "text-neutral-700 hover:bg-black/[0.04] dark:text-neutral-300 dark:hover:bg-white/[0.05]"
+                                isPinNativeDropOver
+                                  ? "bg-blue-500/20 ring-1 ring-blue-500"
+                                  : isPinSelected
+                                    ? "bg-[#E4E4E4] font-medium text-neutral-900 dark:bg-[#383838] dark:text-white"
+                                    : isAnyFolderDragging
+                                      ? "text-neutral-700 dark:text-neutral-300"
+                                      : "text-neutral-700 hover:bg-black/[0.04] dark:text-neutral-300 dark:hover:bg-white/[0.05]"
                               }`
                         }`}
                       >
