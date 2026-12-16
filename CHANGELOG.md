@@ -4,6 +4,12 @@ Mọi thay đổi đáng chú ý của **GalleryPC** được ghi nhận tại �
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-16
+
+### Optimized
+- **Loại bỏ hoàn toàn độ trễ khi bắt đầu kéo thả hàng trăm/ngàn ảnh (`O(N) → O(1)`)** ([win32/mod.rs](src-tauri/src/win32/mod.rs)):
+  - Thay vòng lặp `ILCreateFromPathW` + `SHCreateShellItemArrayFromIDLists` trên luồng giao diện chính bằng `SHCreateDataObject(None, None, None)` nạp 1 khối `CF_HDROP` trực tiếp trong RAM, và chỉ lấy thumbnail có sẵn trong Windows cache (`SIIGBF_INCACHEONLY`) cho thẻ xem trước khi kéo.
+
 ## [1.7.0] - 2026-12-16
 
 ### Added & Fixed

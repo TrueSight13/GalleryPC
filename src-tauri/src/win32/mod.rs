@@ -33,7 +33,7 @@ mod imp {
     use image::imageops::FilterType;
     use image::{ColorType, DynamicImage, RgbImage};
     use std::ffi::OsStr;
-    use std::mem::{size_of, zeroed};
+    use std::mem::{size_of, zeroed, ManuallyDrop};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::process::CommandExt;
     use std::path::Path;
@@ -53,6 +53,7 @@ mod imp {
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDataObject,
         IServiceProvider, CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+        DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
     };
     use windows::Win32::System::Ole::{
         DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize, DROPEFFECT,
@@ -75,16 +76,16 @@ mod imp {
         IPropertyStore, SHGetPropertyStoreFromParsingName, GPS_DEFAULT, GPS_FASTPROPERTIESONLY,
         PROPERTYKEY,
     };
-    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
-        BHID_DataObject, CLSID_DragDropHelper, DragQueryFileW, IDragSourceHelper, IFolderView2,
+        CLSID_DragDropHelper, DragQueryFileW, IDragSourceHelper, IFolderView2,
         ILCreateFromPathW, ILFree, IPersistFolder2, IShellBrowser, IShellItemArray,
-        IShellItemImageFactory, IShellWindows, SHChangeNotify, SHCreateItemFromParsingName,
-        SHCreateShellItemArrayFromIDLists, SHGetNameFromIDList, SHOpenFolderAndSelectItems,
+        IShellItemImageFactory, IShellWindows, SHChangeNotify, SHCreateDataObject,
+        SHCreateItemFromParsingName, SHGetNameFromIDList, SHOpenFolderAndSelectItems,
         ShellExecuteExW, ShellExecuteW, ShellWindows, DROPFILES, HDROP, SEE_MASK_INVOKEIDLIST,
         SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHDRAGIMAGE, SHELLEXECUTEINFOW, SID_STopLevelBrowser,
-        SIGDN_FILESYSPATH, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
-        SORTCOLUMN, SORTDIRECTION, SVGIO_ALLVIEW, SVGIO_FLAG_VIEWORDER, SVGIO_SELECTION, _SVGIO,
+        SIGDN_FILESYSPATH, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_INCACHEONLY,
+        SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY, SORTCOLUMN, SORTDIRECTION, SVGIO_ALLVIEW,
+        SVGIO_FLAG_VIEWORDER, SVGIO_SELECTION, _SVGIO,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER,
@@ -380,11 +381,7 @@ mod imp {
         }
     }
 
-    pub fn clipboard_set_files(paths: &[String], is_cut: bool) -> Result<(), String> {
-        if paths.is_empty() {
-            return Err("No paths to copy".to_string());
-        }
-
+    fn build_hdrop_global(paths: &[String]) -> Result<HGLOBAL, String> {
         let mut wide_paths: Vec<u16> = Vec::new();
         for p in paths {
             wide_paths.extend(OsStr::new(p).encode_wide());
@@ -422,6 +419,15 @@ mod imp {
             );
             let _ = GlobalUnlock(hdrop_mem);
         }
+        Ok(hdrop_mem)
+    }
+
+    pub fn clipboard_set_files(paths: &[String], is_cut: bool) -> Result<(), String> {
+        if paths.is_empty() {
+            return Err("No paths to copy".to_string());
+        }
+
+        let hdrop_mem = build_hdrop_global(paths)?;
 
         let effect_mem: HGLOBAL =
             unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size_of::<u32>()) }
@@ -658,7 +664,11 @@ mod imp {
         }
     }
 
-    fn load_shell_thumb_bgra(path: &str, max_dim: i32) -> Option<(usize, usize, Vec<u8>)> {
+    fn load_shell_thumb_bgra(
+        path: &str,
+        max_dim: i32,
+        flags: SIIGBF,
+    ) -> Option<(usize, usize, Vec<u8>)> {
         let wide = to_wide_null(OsStr::new(path));
         let factory: IShellItemImageFactory =
             unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }.ok()?;
@@ -669,7 +679,7 @@ mod imp {
                         cx: max_dim,
                         cy: max_dim,
                     },
-                    SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK,
+                    flags,
                 )
                 .ok()?
         };
@@ -826,10 +836,23 @@ mod imp {
             }
         }
 
-        // Load up to 3 thumbnails and draw stacked back-to-front
+        // Load up to 3 thumbnails from Windows cache only (0ms stall on uncached videos/cloud files)
         let mut thumbs: Vec<(usize, usize, Vec<u8>)> = Vec::new();
         for p in paths.iter().take(3) {
-            if let Some(t) = load_shell_thumb_bgra(p, THUMB_BOX as i32) {
+            if let Some(t) = load_shell_thumb_bgra(
+                p,
+                THUMB_BOX as i32,
+                SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK | SIIGBF_INCACHEONLY,
+            ) {
+                thumbs.push(t);
+            }
+        }
+        if thumbs.is_empty() && paths.len() == 1 {
+            if let Some(t) = load_shell_thumb_bgra(
+                &paths[0],
+                THUMB_BOX as i32,
+                SIIGBF_ICONONLY | SIIGBF_RESIZETOFIT,
+            ) {
                 thumbs.push(t);
             }
         }
@@ -938,6 +961,39 @@ mod imp {
         ))
     }
 
+    fn build_file_drag_data_object(paths: &[String]) -> Result<IDataObject, String> {
+        let hdrop_mem = build_hdrop_global(paths)?;
+        let data_object: IDataObject = match unsafe { SHCreateDataObject(None, None, None) } {
+            Ok(obj) => obj,
+            Err(e) => {
+                unsafe {
+                    let _ = GlobalFree(hdrop_mem);
+                }
+                return Err(format!("SHCreateDataObject failed: {e}"));
+            }
+        };
+
+        let fmt = FORMATETC {
+            cfFormat: CF_HDROP_FORMAT as u16,
+            ptd: null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        let med = STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 { hGlobal: hdrop_mem },
+            pUnkForRelease: ManuallyDrop::new(None),
+        };
+        if let Err(e) = unsafe { data_object.SetData(&fmt, &med, true) } {
+            unsafe {
+                let _ = GlobalFree(hdrop_mem);
+            }
+            return Err(format!("IDataObject::SetData CF_HDROP failed: {e}"));
+        }
+        Ok(data_object)
+    }
+
     pub fn start_file_drag(paths: &[String]) -> Result<String, String> {
         if paths.is_empty() {
             return Ok("none".to_string());
@@ -947,39 +1003,7 @@ mod imp {
             let _ = OleInitialize(None);
         }
 
-        let mut pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
-        let mut owned_pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(paths.len());
-        for p in paths {
-            let wide = to_wide_null(OsStr::new(p));
-            let pidl = unsafe { ILCreateFromPathW(PCWSTR(wide.as_ptr())) };
-            if !pidl.is_null() {
-                pidls.push(pidl as *const ITEMIDLIST);
-                owned_pidls.push(pidl);
-            }
-        }
-
-        struct PidlGuard(Vec<*mut ITEMIDLIST>);
-        impl Drop for PidlGuard {
-            fn drop(&mut self) {
-                for pidl in &self.0 {
-                    if !pidl.is_null() {
-                        unsafe { ILFree(Some(*pidl as *const _)) };
-                    }
-                }
-            }
-        }
-        let _pidl_guard = PidlGuard(owned_pidls);
-
-        if pidls.is_empty() {
-            return Err("No valid files to drag".to_string());
-        }
-
-        let item_array: IShellItemArray =
-            unsafe { SHCreateShellItemArrayFromIDLists(&pidls) }
-                .map_err(|e| format!("SHCreateShellItemArrayFromIDLists failed: {e}"))?;
-
-        let data_object: IDataObject = unsafe { item_array.BindToHandler(None, &BHID_DataObject) }
-            .map_err(|e| format!("BindToHandler(BHID_DataObject) failed: {e}"))?;
+        let data_object = build_file_drag_data_object(paths)?;
 
         // Attach native Explorer-style stacked drag thumbnail + count badge
         if let Some((hbmp, size)) = build_drag_preview_bitmap(paths) {
@@ -1377,6 +1401,68 @@ mod imp {
 
         None
     }
+
+    #[cfg(test)]
+    pub(super) fn verify_fast_drag_data_object_5000_paths() {
+        let _com = init_com_sta();
+        let paths: Vec<String> = (0..5000)
+            .map(|i| format!(r"C:\NonExistentGalleryPcTest\img_{i}.jpg"))
+            .collect();
+
+        let data_obj = build_file_drag_data_object(&paths).unwrap();
+        let fmt = FORMATETC {
+            cfFormat: CF_HDROP_FORMAT as u16,
+            ptd: null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        let mut med = unsafe { data_obj.GetData(&fmt) }.expect("CF_HDROP GetData");
+        assert_eq!(med.tymed, TYMED_HGLOBAL.0 as u32);
+        let hdrop = HDROP(unsafe { med.u.hGlobal.0 });
+        let count = unsafe { DragQueryFileW(hdrop, 0xFFFFFFFF, None) };
+        assert_eq!(count, 5000);
+
+        let mut buf0 = [0u16; 260];
+        let len0 = unsafe { DragQueryFileW(hdrop, 0, Some(&mut buf0)) } as usize;
+        assert_eq!(
+            String::from_utf16_lossy(&buf0[..len0]),
+            r"C:\NonExistentGalleryPcTest\img_0.jpg"
+        );
+        let mut buf_last = [0u16; 260];
+        let len_last = unsafe { DragQueryFileW(hdrop, 4999, Some(&mut buf_last)) } as usize;
+        assert_eq!(
+            String::from_utf16_lossy(&buf_last[..len_last]),
+            r"C:\NonExistentGalleryPcTest\img_4999.jpg"
+        );
+        unsafe { windows::Win32::System::Ole::ReleaseStgMedium(&mut med) };
+
+        if let Some((hbmp, size)) = build_drag_preview_bitmap(&paths) {
+            let mut shdi = SHDRAGIMAGE {
+                sizeDragImage: size,
+                ptOffset: POINT {
+                    x: size.cx / 2,
+                    y: size.cy / 2,
+                },
+                hbmpDragImage: hbmp,
+                crColorKey: COLORREF(0xFFFFFFFF),
+            };
+            let res = unsafe {
+                CoCreateInstance::<_, IDragSourceHelper>(
+                    &CLSID_DragDropHelper,
+                    None,
+                    CLSCTX_INPROC_SERVER,
+                )
+                .and_then(|helper| helper.InitializeFromBitmap(&mut shdi, &data_obj))
+            };
+            if res.is_err() {
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(hbmp.0));
+                }
+            }
+            assert!(res.is_ok(), "IDragSourceHelper failed: {res:?}");
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -1437,6 +1523,76 @@ mod imp {
     ) -> Option<super::ExplorerFolderOrder> {
         None
     }
+
+    #[cfg(test)]
+    pub(super) fn verify_fast_drag_data_object_5000_paths() {
+        let _com = init_com_sta();
+        let paths: Vec<String> = (0..5000)
+            .map(|i| format!(r"C:\NonExistentGalleryPcTest\img_{i}.jpg"))
+            .collect();
+
+        let data_obj = build_file_drag_data_object(&paths).unwrap();
+        let fmt = FORMATETC {
+            cfFormat: CF_HDROP_FORMAT as u16,
+            ptd: null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        let mut med = unsafe { data_obj.GetData(&fmt) }.expect("CF_HDROP GetData");
+        assert_eq!(med.tymed, TYMED_HGLOBAL.0 as u32);
+        let hdrop = HDROP(unsafe { med.u.hGlobal.0 });
+        let count = unsafe { DragQueryFileW(hdrop, 0xFFFFFFFF, None) };
+        assert_eq!(count, 5000);
+
+        let mut buf0 = [0u16; 260];
+        let len0 = unsafe { DragQueryFileW(hdrop, 0, Some(&mut buf0)) } as usize;
+        assert_eq!(
+            String::from_utf16_lossy(&buf0[..len0]),
+            r"C:\NonExistentGalleryPcTest\img_0.jpg"
+        );
+        let mut buf_last = [0u16; 260];
+        let len_last = unsafe { DragQueryFileW(hdrop, 4999, Some(&mut buf_last)) } as usize;
+        assert_eq!(
+            String::from_utf16_lossy(&buf_last[..len_last]),
+            r"C:\NonExistentGalleryPcTest\img_4999.jpg"
+        );
+        unsafe { windows::Win32::System::Ole::ReleaseStgMedium(&mut med) };
+
+        if let Some((hbmp, size)) = build_drag_preview_bitmap(&paths) {
+            let mut shdi = SHDRAGIMAGE {
+                sizeDragImage: size,
+                ptOffset: POINT {
+                    x: size.cx / 2,
+                    y: size.cy / 2,
+                },
+                hbmpDragImage: hbmp,
+                crColorKey: COLORREF(0xFFFFFFFF),
+            };
+            let res = unsafe {
+                CoCreateInstance::<_, IDragSourceHelper>(
+                    &CLSID_DragDropHelper,
+                    None,
+                    CLSCTX_INPROC_SERVER,
+                )
+                .and_then(|helper| helper.InitializeFromBitmap(&mut shdi, &data_obj))
+            };
+            if res.is_err() {
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(hbmp.0));
+                }
+            }
+            assert!(res.is_ok(), "IDragSourceHelper failed: {res:?}");
+        }
+    }
 }
 
 pub use imp::*;
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn test_build_file_drag_data_object_5000_paths_and_drag_helper() {
+        super::imp::verify_fast_drag_data_object_5000_paths();
+    }
+}
