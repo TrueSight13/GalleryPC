@@ -97,27 +97,72 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
   const setContextMenu = useGalleryStore((s) => s.setContextMenu);
   const setAddFolderModalOpen = useGalleryStore((s) => s.setAddFolderModalOpen);
   const toggleFavoritePaths = useGalleryStore((s) => s.toggleFavoritePaths);
-  const moveOrCopyPaths = useGalleryStore((s) => s.moveOrCopyPaths);
   const nativeDropTargetPath = useGalleryStore((s) => s.nativeDropTargetPath);
   const nativeDropTargetZone = useGalleryStore((s) => s.nativeDropTargetZone);
   const folderDragSource = useGalleryStore(
     (s) => s.folderDrag?.sourcePath ?? null,
   );
-  const showToast = useGalleryStore((s) => s.showToast);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const scrollRestorePendingForRef = useRef<number | null>(null);
   const marqueeDraggedRef = useRef(false);
+  const marqueeRef = useRef<MarqueeBox | null>(null);
   const wheelLastStepRef = useRef(0);
   const wheelDeltaAccRef = useRef(0);
   const pendingScrollRatioRef = useRef<number | null>(null);
   const zoomPillTimerRef = useRef<number | null>(null);
   const [innerContainerWidth, setInnerContainerWidth] = useState(920);
   const [marquee, setMarquee] = useState<MarqueeBox | null>(null);
-  const [dragOverFolderPath, setDragOverFolderPath] = useState<string | null>(
-    null,
-  );
   const [zoomPill, setZoomPill] = useState<number | null>(null);
+  // shortcut: videos in Temporary Folders without DB metadata stay 1:1 in Justified mode until added to This PC (image dimensions hydrate live via ThumbImage)
+  const [liveDims, setLiveDims] = useState<Record<string, { w: number; h: number }>>({});
+  const pendingDimsRef = useRef<Record<string, { w: number; h: number }>>({});
+  const dimsFlushTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (dimsFlushTimerRef.current !== null) {
+      window.clearTimeout(dimsFlushTimerRef.current);
+      dimsFlushTimerRef.current = null;
+    }
+    pendingDimsRef.current = {};
+    setLiveDims({});
+  }, [activeNav, activeFolderPath]);
+
+  useEffect(() => {
+    return () => {
+      if (dimsFlushTimerRef.current !== null) {
+        window.clearTimeout(dimsFlushTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleImageDimensions = useCallback(
+    (path: string, width: number, height: number) => {
+      pendingDimsRef.current[path] = { w: width, h: height };
+      if (dimsFlushTimerRef.current !== null) return;
+      dimsFlushTimerRef.current = window.setTimeout(() => {
+        dimsFlushTimerRef.current = null;
+        const batch = pendingDimsRef.current;
+        pendingDimsRef.current = {};
+        const entries = Object.entries(batch);
+        if (entries.length === 0) return;
+        setLiveDims((prev) => {
+          let changed = false;
+          let next: Record<string, { w: number; h: number }> | null = null;
+          for (const [p, dim] of entries) {
+            const cur = prev[p];
+            if (!cur || cur.w !== dim.w || cur.h !== dim.h) {
+              if (!next) next = { ...prev };
+              next[p] = dim;
+              changed = true;
+            }
+          }
+          return changed && next ? next : prev;
+        });
+      }, 60);
+    },
+    [],
+  );
 
   const horizontalPad = 40; // px-5 * 2
   const hasGridContent =
@@ -141,39 +186,61 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
   }, [hasGridContent]);
 
   const effectiveGroupByDate = groupByDate && isDateSortField(sortField);
+  const isJustified = columnCount <= 3;
+  const gridCols = Math.max(4, columnCount);
+
+  const gapPx = 4;
+  const innerWidth = Math.max(240, innerContainerWidth);
+  const cellWidth = (innerWidth - gapPx * (gridCols - 1)) / gridCols;
+  const captionExtra = showFilenames ? 24 : 0;
+  const mediaRowHeight = Math.ceil(cellWidth + captionExtra + gapPx);
+  const subfolderRowHeight = Math.ceil(cellWidth + 42 + gapPx);
+
+  const effectiveItems = useMemo(() => {
+    if (!isJustified) return items;
+    let changed = false;
+    const next = items.map((it) => {
+      if (it.width && it.height) return it;
+      const dim = liveDims[it.path];
+      if (!dim) return it;
+      changed = true;
+      return { ...it, width: dim.w, height: dim.h };
+    });
+    return changed ? next : items;
+  }, [isJustified, items, liveDims]);
 
   const { rows } = useMemo(
     () =>
       buildVirtualRows({
-        items,
+        items: effectiveItems,
         subfolders,
         archives,
         collapsedSections,
-        columnCount,
+        columnCount: gridCols,
+        justified: isJustified,
+        containerWidth: innerWidth,
+        gapPx,
+        captionExtra,
         groupByDate: effectiveGroupByDate,
         dateAxis,
         granularity: groupGranularity,
         lang: language,
       }),
     [
-      items,
+      effectiveItems,
       subfolders,
       archives,
       collapsedSections,
-      columnCount,
+      gridCols,
+      isJustified,
+      innerWidth,
+      captionExtra,
       effectiveGroupByDate,
       dateAxis,
       groupGranularity,
       language,
     ],
   );
-
-  const gapPx = 4;
-  const innerWidth = Math.max(240, innerContainerWidth);
-  const cellWidth = (innerWidth - gapPx * (columnCount - 1)) / columnCount;
-  const captionExtra = showFilenames ? 24 : 0;
-  const mediaRowHeight = Math.ceil(cellWidth + captionExtra + gapPx);
-  const subfolderRowHeight = Math.ceil(cellWidth + 42 + gapPx);
 
   const rowVirtualizer = useVirtualizer({
     count: rows.length,
@@ -188,6 +255,7 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
       if (row.kind === "contentHeader")
         return subfolders.length > 0 || archives.length > 0 ? 44 : 34;
       if (row.kind === "groupHeader") return idx === 0 ? 32 : 44;
+      if (row.kind === "justifiedRow") return row.rowHeight;
       return mediaRowHeight;
     },
     overscan: 3,
@@ -203,7 +271,7 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
       const maxScroll = Math.max(0, rowVirtualizer.getTotalSize() - el.clientHeight);
       el.scrollTop = Math.round(ratio * maxScroll);
     }
-  }, [mediaRowHeight, subfolderRowHeight, rows.length, rowVirtualizer]);
+  }, [mediaRowHeight, subfolderRowHeight, isJustified, innerWidth, rows, rowVirtualizer]);
 
   // Flatten visible selectable items across open sections (Zips -> Subfolders -> Contents)
   const typeAheadCandidates = useMemo(
@@ -250,7 +318,7 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
     const targetLower = targetItem.path.toLowerCase();
     const matchRow = rows.findIndex(
       (r) =>
-        r.kind === "mediaRow" &&
+        (r.kind === "mediaRow" || r.kind === "justifiedRow") &&
         r.items.some((entry) => entry.item.path.toLowerCase() === targetLower),
     );
     if (matchRow < 0) return;
@@ -498,7 +566,7 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
         wheelLastStepRef.current = performance.now();
 
         const cur = useAppStore.getState().columnCount;
-        const next = delta < 0 ? Math.max(3, cur - 1) : Math.min(12, cur + 1);
+        const next = delta < 0 ? Math.min(12, cur + 1) : Math.max(3, cur - 1);
         if (next !== cur) {
           const maxScroll = Math.max(1, el.scrollHeight - el.clientHeight);
           pendingScrollRatioRef.current = el.scrollTop / maxScroll;
@@ -518,49 +586,74 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
   }, [lightboxIndex, setColumnCount]);
 
   // Marquee drag selection over background; plain click on empty space deselects
+  const isMarqueeActive = marquee !== null;
   useEffect(() => {
-    if (!marquee) return;
+    if (!isMarqueeActive) return;
+    let rafId: number | null = null;
+    let latestClientX = 0;
+    let latestClientY = 0;
+
     const onMouseMove = (e: MouseEvent) => {
-      if (Math.hypot(e.clientX - marquee.startX, e.clientY - marquee.startY) < 6) {
+      const box = marqueeRef.current;
+      if (!box) return;
+      if (Math.hypot(e.clientX - box.startX, e.clientY - box.startY) < 6) {
         return;
       }
       marqueeDraggedRef.current = true;
-      setMarquee((prev) =>
-        prev ? { ...prev, curX: e.clientX, curY: e.clientY } : null,
-      );
-      const container = scrollRef.current;
-      if (!container) return;
+      latestClientX = e.clientX;
+      latestClientY = e.clientY;
+      if (rafId !== null) return;
 
-      const left = Math.min(marquee.startX, e.clientX);
-      const right = Math.max(marquee.startX, e.clientX);
-      const top = Math.min(marquee.startY, e.clientY);
-      const bottom = Math.max(marquee.startY, e.clientY);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        const activeBox = marqueeRef.current;
+        if (!activeBox) return;
+        const updated: MarqueeBox = {
+          ...activeBox,
+          curX: latestClientX,
+          curY: latestClientY,
+        };
+        marqueeRef.current = updated;
+        setMarquee(updated);
+        const container = scrollRef.current;
+        if (!container) return;
 
-      const cards = container.querySelectorAll<HTMLElement>(
-        "[data-media-path], [data-archive-path], [data-subfolder-path]",
-      );
-      const next = marquee.baseSelection
-        ? new Set<string>(marquee.baseSelection)
-        : new Set<string>();
-      cards.forEach((card) => {
-        const r = card.getBoundingClientRect();
-        const intersects =
-          r.right >= left && r.left <= right && r.bottom >= top && r.top <= bottom;
-        const p =
-          card.dataset.mediaPath ??
-          card.dataset.archivePath ??
-          card.dataset.subfolderPath;
-        if (intersects && p) {
-          next.add(p);
-        }
+        const left = Math.min(updated.startX, updated.curX);
+        const right = Math.max(updated.startX, updated.curX);
+        const top = Math.min(updated.startY, updated.curY);
+        const bottom = Math.max(updated.startY, updated.curY);
+
+        const cards = container.querySelectorAll<HTMLElement>(
+          "[data-media-path], [data-archive-path], [data-subfolder-path]",
+        );
+        const next = updated.baseSelection
+          ? new Set<string>(updated.baseSelection)
+          : new Set<string>();
+        cards.forEach((card) => {
+          const r = card.getBoundingClientRect();
+          const intersects =
+            r.right >= left && r.left <= right && r.bottom >= top && r.top <= bottom;
+          const p =
+            card.dataset.mediaPath ??
+            card.dataset.archivePath ??
+            card.dataset.subfolderPath;
+          if (intersects && p) {
+            next.add(p);
+          }
+        });
+        setSelectionSet(next, updated.baseSelection ? undefined : null);
       });
-      setSelectionSet(next, marquee.baseSelection ? undefined : null);
     };
 
     const onMouseUp = (e: MouseEvent) => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      const activeBox = marqueeRef.current;
       if (
         !marqueeDraggedRef.current &&
-        !marquee.baseSelection &&
+        !activeBox?.baseSelection &&
         !e.ctrlKey &&
         !e.metaKey &&
         !e.shiftKey
@@ -568,16 +661,20 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
         clearSelection();
       }
       marqueeDraggedRef.current = false;
+      marqueeRef.current = null;
       setMarquee(null);
     };
 
     window.addEventListener("mousemove", onMouseMove);
     window.addEventListener("mouseup", onMouseUp);
     return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", onMouseUp);
     };
-  }, [marquee, setSelectionSet, clearSelection]);
+  }, [isMarqueeActive, setSelectionSet, clearSelection]);
 
   const handleCardClick = (e: React.MouseEvent, item: MediaItem, index: number) => {
     e.stopPropagation();
@@ -610,27 +707,6 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
     }
     selectSingle(primaryPath, itemIndex);
     return [primaryPath];
-  };
-
-  const handleSubfolderDrop = async (e: React.DragEvent, targetPath: string) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setDragOverFolderPath(null);
-    const raw = e.dataTransfer.getData("application/x-gallerypc-paths");
-    if (!raw) return;
-    try {
-      const sourcePaths = JSON.parse(raw) as string[];
-      if (!Array.isArray(sourcePaths) || sourcePaths.length === 0) return;
-      const isMove = !e.ctrlKey;
-      await moveOrCopyPaths(sourcePaths, targetPath, isMove);
-      const msg = (isMove ? t.toasts.moved : t.toasts.copiedFiles).replace(
-        "{count}",
-        String(sourcePaths.length),
-      );
-      showToast(msg);
-    } catch (err) {
-      showToast(String(err), "error");
-    }
   };
 
   // Empty state: no watched folders yet
@@ -697,6 +773,127 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
     );
   }
 
+  const renderMediaCard = (
+    item: MediaItem,
+    index: number,
+    justified?: {
+      width: number;
+      mediaHeight: number;
+    },
+  ) => {
+    const isSelected = selectedPaths.has(item.path);
+    const isCut = cutPaths.has(item.path);
+    const tooltip = `${item.name}\n${formatBytes(item.size)} • ${item.ext.toUpperCase()}\n${formatDateTime(item.takenAt ?? item.modifiedAt, language)}`;
+
+    return (
+      <div
+        key={item.id}
+        data-media-path={item.path}
+        onPointerDown={(e) =>
+          startPendingNativeFileDrag(e, () => resolveDragPaths(item.path, index))
+        }
+        onClick={(e) => handleCardClick(e, item, index)}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          setLightboxIndex(index);
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!selectedPaths.has(item.path)) {
+            selectSingle(item.path, index);
+          }
+          setContextMenu({
+            x: e.clientX,
+            y: e.clientY,
+            kind: "media",
+            item,
+          });
+        }}
+        title={tooltip}
+        style={justified ? { width: justified.width } : undefined}
+        className={`group relative cursor-pointer ${
+          justified ? "shrink-0" : ""
+        } ${isCut ? "opacity-45" : ""}`}
+      >
+        <div
+          style={justified ? { height: justified.mediaHeight } : undefined}
+          className={`relative w-full overflow-hidden rounded-[4px] bg-neutral-100 transition dark:bg-[#2B2B2B] ${
+            justified ? "" : "aspect-square"
+          } ${
+            isSelected
+              ? "ring-2 ring-[#0072DE] ring-offset-1 ring-offset-white dark:ring-offset-[#202020]"
+              : ""
+          }`}
+        >
+          <ThumbImage
+            path={item.path}
+            mtime={item.modifiedAt}
+            size={item.size}
+            mediaType={item.mediaType}
+            preferFullImage={Boolean(justified && item.mediaType === "image")}
+            onDimensions={
+              justified && (!item.width || !item.height)
+                ? handleImageDimensions
+                : undefined
+            }
+            alt={item.name}
+          />
+
+          {/* Top-left selection checkbox (hover or selected) */}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              toggleSelect(item.path, index);
+            }}
+            className={`absolute left-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full border transition ${
+              isSelected
+                ? "border-[#0072DE] bg-[#0072DE] text-white opacity-100"
+                : "border-white/80 bg-black/35 text-transparent opacity-0 group-hover:opacity-100"
+            }`}
+          >
+            <Check className="h-3 w-3 stroke-[3]" />
+          </button>
+
+          {/* Top-right favorite heart */}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void toggleFavoritePaths([item.path], !item.isFavorite);
+            }}
+            className={`absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full transition ${
+              item.isFavorite
+                ? "bg-black/40 text-rose-500 opacity-100"
+                : "bg-black/35 text-white/85 opacity-0 hover:text-rose-400 group-hover:opacity-100"
+            }`}
+          >
+            <Heart
+              className={`h-3.5 w-3.5 ${
+                item.isFavorite ? "fill-rose-500" : ""
+              }`}
+            />
+          </button>
+
+          {/* Video duration badge — BOTTOM-LEFT */}
+          {item.mediaType === "video" && (
+            <div className="pointer-events-none absolute bottom-1.5 left-1.5 inline-flex items-center gap-1 rounded-[4px] bg-black/60 px-1.5 py-0.5 text-[11px] font-medium leading-none text-white backdrop-blur-[2px]">
+              <PlaySquare className="h-3 w-3 stroke-[1.8]" />
+              <span>{formatDuration(item.durationMs) || "00:00"}</span>
+            </div>
+          )}
+        </div>
+
+        {showFilenames && (
+          <div className="mt-1 truncate px-0.5 text-center text-[11px] text-neutral-600 dark:text-neutral-300">
+            {item.name}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="relative flex min-h-0 flex-1 flex-col bg-white dark:bg-[#202020]">
       <div
@@ -733,7 +930,7 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
           marqueeDraggedRef.current = false;
           resetTypeAhead();
           const preserveExisting = e.ctrlKey || e.metaKey || e.shiftKey;
-          setMarquee({
+          const initialBox: MarqueeBox = {
             startX: e.clientX,
             startY: e.clientY,
             curX: e.clientX,
@@ -741,7 +938,9 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
             baseSelection: preserveExisting
               ? new Set(useGalleryStore.getState().selectedPaths)
               : null,
-          });
+          };
+          marqueeRef.current = initialBox;
+          setMarquee(initialBox);
         }}
         onContextMenu={(e) => {
           const target = e.target as HTMLElement;
@@ -845,7 +1044,7 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
                   <div
                     style={{
                       display: "grid",
-                      gridTemplateColumns: `repeat(${columnCount}, minmax(0, 1fr))`,
+                      gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))`,
                       gap: `${gapPx}px`,
                     }}
                   >
@@ -1023,7 +1222,7 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
                   <div
                     style={{
                       display: "grid",
-                      gridTemplateColumns: `repeat(${columnCount}, minmax(0, 1fr))`,
+                      gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))`,
                       gap: `${gapPx}px`,
                     }}
                   >
@@ -1037,9 +1236,8 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
                         activeNav !== "this_pc" &&
                         folderDragSource?.toLowerCase() === subLower;
                       const isDropTarget =
-                        dragOverFolderPath?.toLowerCase() === subLower ||
-                        (nativeDropTargetZone === "grid" &&
-                          nativeDropTargetPath?.toLowerCase() === subLower);
+                        nativeDropTargetZone === "grid" &&
+                        nativeDropTargetPath?.toLowerCase() === subLower;
                       return (
                         <div
                           key={sub.path}
@@ -1053,25 +1251,6 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
                                     resolveDragPaths(sub.path, -1),
                                   )
                           }
-                          onDragOver={(e) => {
-                            if (
-                              e.dataTransfer.types.includes(
-                                "application/x-gallerypc-paths",
-                              )
-                            ) {
-                              e.preventDefault();
-                              e.dataTransfer.dropEffect = e.ctrlKey ? "copy" : "move";
-                              setDragOverFolderPath(sub.path);
-                            }
-                          }}
-                          onDragLeave={() => {
-                            if (dragOverFolderPath === sub.path) {
-                              setDragOverFolderPath(null);
-                            }
-                          }}
-                          onDrop={(e) => {
-                            void handleSubfolderDrop(e, sub.path);
-                          }}
                           onDoubleClick={(e) => {
                             e.stopPropagation();
                             if (e.ctrlKey || e.metaKey || e.shiftKey) return;
@@ -1335,118 +1514,24 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
                   <div
                     style={{
                       display: "grid",
-                      gridTemplateColumns: `repeat(${columnCount}, minmax(0, 1fr))`,
+                      gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))`,
                       gap: `${gapPx}px`,
                     }}
                   >
-                    {row.items.map(({ item, index }) => {
-                      const isSelected = selectedPaths.has(item.path);
-                      const isCut = cutPaths.has(item.path);
-                      const tooltip = `${item.name}\n${formatBytes(item.size)} • ${item.ext.toUpperCase()}\n${formatDateTime(item.takenAt ?? item.modifiedAt, language)}`;
+                    {row.items.map(({ item, index }) =>
+                      renderMediaCard(item, index),
+                    )}
+                  </div>
+                )}
 
-                      return (
-                        <div
-                          key={item.id}
-                          data-media-path={item.path}
-                          onPointerDown={(e) =>
-                            startPendingNativeFileDrag(e, () =>
-                              resolveDragPaths(item.path, index),
-                            )
-                          }
-                          onClick={(e) => handleCardClick(e, item, index)}
-                          onDoubleClick={(e) => {
-                            e.stopPropagation();
-                            setLightboxIndex(index);
-                          }}
-                          onContextMenu={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            if (!selectedPaths.has(item.path)) {
-                              selectSingle(item.path, index);
-                            }
-                            setContextMenu({
-                              x: e.clientX,
-                              y: e.clientY,
-                              kind: "media",
-                              item,
-                            });
-                          }}
-                          title={tooltip}
-                          className={`group relative cursor-pointer ${
-                            isCut ? "opacity-45" : ""
-                          }`}
-                        >
-                          <div
-                            className={`relative aspect-square w-full overflow-hidden rounded-[4px] bg-neutral-100 transition dark:bg-[#2B2B2B] ${
-                              isSelected
-                                ? "ring-2 ring-[#0072DE] ring-offset-1 ring-offset-white dark:ring-offset-[#202020]"
-                                : ""
-                            }`}
-                          >
-                            <ThumbImage
-                              path={item.path}
-                              mtime={item.modifiedAt}
-                              size={item.size}
-                              mediaType={item.mediaType}
-                              alt={item.name}
-                            />
-
-                            {/* Top-left selection checkbox (hover or selected) */}
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                toggleSelect(item.path, index);
-                              }}
-                              className={`absolute left-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full border transition ${
-                                isSelected
-                                  ? "border-[#0072DE] bg-[#0072DE] text-white opacity-100"
-                                  : "border-white/80 bg-black/35 text-transparent opacity-0 group-hover:opacity-100"
-                              }`}
-                            >
-                              <Check className="h-3 w-3 stroke-[3]" />
-                            </button>
-
-                            {/* Top-right favorite heart */}
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void toggleFavoritePaths(
-                                  [item.path],
-                                  !item.isFavorite,
-                                );
-                              }}
-                              className={`absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full transition ${
-                                item.isFavorite
-                                  ? "bg-black/40 text-rose-500 opacity-100"
-                                  : "bg-black/35 text-white/85 opacity-0 hover:text-rose-400 group-hover:opacity-100"
-                              }`}
-                            >
-                              <Heart
-                                className={`h-3.5 w-3.5 ${
-                                  item.isFavorite ? "fill-rose-500" : ""
-                                }`}
-                              />
-                            </button>
-
-                            {/* Video duration badge — BOTTOM-LEFT */}
-                            {item.mediaType === "video" && (
-                              <div className="pointer-events-none absolute bottom-1.5 left-1.5 inline-flex items-center gap-1 rounded-[4px] bg-black/60 px-1.5 py-0.5 text-[11px] font-medium leading-none text-white backdrop-blur-[2px]">
-                                <PlaySquare className="h-3 w-3 stroke-[1.8]" />
-                                <span>{formatDuration(item.durationMs) || "00:00"}</span>
-                              </div>
-                            )}
-                          </div>
-
-                          {showFilenames && (
-                            <div className="mt-1 truncate px-0.5 text-center text-[11px] text-neutral-600 dark:text-neutral-300">
-                              {item.name}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
+                {row.kind === "justifiedRow" && (
+                  <div className="flex items-start" style={{ gap: `${gapPx}px` }}>
+                    {row.items.map(({ item, index, width }) =>
+                      renderMediaCard(item, index, {
+                        width,
+                        mediaHeight: row.mediaHeight,
+                      }),
+                    )}
                   </div>
                 )}
               </div>
@@ -1470,7 +1555,7 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
       {/* Transient Ctrl+Wheel Column Indicator Pill */}
       {zoomPill !== null && (
         <div className="pointer-events-none absolute left-1/2 top-3 z-30 -translate-x-1/2 rounded-full bg-black/70 px-3 py-1 text-xs font-semibold tabular-nums text-white shadow-md backdrop-blur">
-          {zoomPill} {t.toolbar.columns}
+          {zoomPill <= 3 ? "Justified (4)" : `${zoomPill} ${t.toolbar.columns}`}
         </div>
       )}
 

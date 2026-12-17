@@ -10,15 +10,8 @@ import {
   X,
 } from "lucide-react";
 import { useT } from "@/i18n";
+import { getParentDir } from "@/lib/pathSelection";
 import { useGalleryStore } from "@/stores/galleryStore";
-
-function getParentDir(rawPath: string): string | null {
-  const clean = rawPath.replace(/[\\/]+$/, "");
-  const sep = Math.max(clean.lastIndexOf("\\"), clean.lastIndexOf("/"));
-  if (sep <= 0) return null;
-  const parent = clean.slice(0, sep);
-  return /^[a-zA-Z]:$/.test(parent) ? `${parent}\\` : parent;
-}
 
 export function ActionModals() {
   const t = useT();
@@ -560,16 +553,20 @@ export function ActionModals() {
                     setFolderPicker(null);
                     try {
                       if (current.mode === "paste") {
-                        await pasteInto(folder.path);
-                        showToast(t.toasts.pasted.replace("{count}", "file"));
+                        const count = await pasteInto(folder.path);
+                        if (count && count > 0) {
+                          showToast(t.toasts.pasted.replace("{count}", String(count)));
+                        }
                       } else {
-                        await moveOrCopyPaths(current.paths, folder.path, true);
-                        showToast(
-                          t.toasts.moved.replace(
-                            "{count}",
-                            String(current.paths.length),
-                          ),
-                        );
+                        const done = await moveOrCopyPaths(current.paths, folder.path, true);
+                        if (done) {
+                          showToast(
+                            t.toasts.moved.replace(
+                              "{count}",
+                              String(current.paths.length),
+                            ),
+                          );
+                        }
                       }
                     } catch (err) {
                       showToast(String(err), "error");

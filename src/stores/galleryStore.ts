@@ -235,7 +235,7 @@ interface GalleryState {
 
   copyPaths: (paths: string[]) => Promise<void>;
   cutSelectedPaths: (paths: string[]) => Promise<void>;
-  pasteInto: (targetDir?: string) => Promise<void>;
+  pasteInto: (targetDir?: string) => Promise<number | null>;
   toggleFavoritePaths: (paths: string[], nextFav: boolean) => Promise<void>;
   renamePath: (oldPath: string, newName: string) => Promise<void>;
   createFolderIn: (parentDir: string, name: string) => Promise<void>;
@@ -806,7 +806,7 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
     });
   },
 
-  switchTabSelection: (fromTabId, toTabId) => {
+  switchTabSelection: (fromTabId: string, toTabId: string) => {
     if (fromTabId === toTabId) return;
     const {
       selectedPaths,
@@ -815,15 +815,21 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
       anchorIndex,
       tabSelections,
     } = get();
-    const nextTabSelections = {
-      ...tabSelections,
-      [fromTabId]: {
+    const aliveIds = new Set(useAppStore.getState().tabs.map((tb) => tb.id));
+    const nextTabSelections: typeof tabSelections = {};
+    for (const [id, entry] of Object.entries(tabSelections)) {
+      if (aliveIds.has(id)) {
+        nextTabSelections[id] = entry;
+      }
+    }
+    if (aliveIds.has(fromTabId)) {
+      nextTabSelections[fromTabId] = {
         paths: [...selectedPaths],
         anchorPath,
         focusPath,
         anchorIndex,
-      },
-    };
+      };
+    }
     const target = nextTabSelections[toTabId];
     set({
       tabSelections: nextTabSelections,
@@ -1016,7 +1022,7 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
 
   pasteInto: async (targetDir) => {
     const hasFiles = await clipboardHasFiles();
-    if (!hasFiles) return;
+    if (!hasFiles) return null;
 
     const app = useAppStore.getState();
     const resolvedTarget =
@@ -1024,7 +1030,7 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
 
     if (!resolvedTarget) {
       set({ folderPicker: { mode: "paste" } });
-      return;
+      return null;
     }
 
     const conflicts = await clipboardCheckPasteConflicts(resolvedTarget);
@@ -1038,7 +1044,7 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
           conflicts,
         },
       });
-      return;
+      return null;
     }
 
     const res = await clipboardPaste(resolvedTarget);
@@ -1047,6 +1053,7 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
     }
     await get().refreshFolders();
     await get().refreshQuery();
+    return res.pastedPaths.length;
   },
 
   toggleFavoritePaths: async (paths, nextFav) => {

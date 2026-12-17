@@ -55,7 +55,7 @@ export function buildTypeAheadCandidates(rows: VirtualRow[]): TypeAheadCandidate
           itemIndex: -1,
         });
       }
-    } else if (row.kind === "mediaRow") {
+    } else if (row.kind === "mediaRow" || row.kind === "justifiedRow") {
       for (const entry of row.items) {
         out.push({
           path: entry.item.path,
@@ -105,6 +105,7 @@ export function findGridArrowTarget(
   key: GridArrowKey,
 ): GridNavCell | null {
   const gridRows: GridNavCell[][] = [];
+
   for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
     const row = rows[rowIndex];
     if (row.kind === "zipRow" && row.archives.length > 0) {
@@ -115,7 +116,10 @@ export function findGridArrowTarget(
       gridRows.push(
         row.folders.map((sf) => ({ path: sf.path, rowIndex, itemIndex: -1 })),
       );
-    } else if (row.kind === "mediaRow" && row.items.length > 0) {
+    } else if (
+      (row.kind === "mediaRow" || row.kind === "justifiedRow") &&
+      row.items.length > 0
+    ) {
       gridRows.push(
         row.items.map((entry) => ({
           path: entry.item.path,

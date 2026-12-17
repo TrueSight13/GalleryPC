@@ -132,10 +132,11 @@ export function ContextMenu() {
             .map((a) => a.path)
         : [contextMenu.archive.path]
       : [];
+  const archiveTargetSet = new Set(archiveTargets);
   const anyArchiveUnfavorited =
     archiveTargets.length > 0 &&
     archives.some(
-      (a) => archiveTargets.includes(a.path) && !a.isFavorite,
+      (a) => archiveTargetSet.has(a.path) && !a.isFavorite,
     );
   const primaryPath =
     contextMenu.item?.path ??
@@ -148,9 +149,12 @@ export function ContextMenu() {
     contextMenu.archive?.name ??
     "";
 
-  const anyUnfavorited = items.some(
-    (it) => selectedArray.includes(it.path) && !it.isFavorite,
-  );
+  const anyUnfavorited =
+    selectedPaths.size > 0
+      ? items.some((it) => selectedPaths.has(it.path) && !it.isFavorite)
+      : contextMenu.item
+        ? !contextMenu.item.isFavorite
+        : false;
 
   const copyPathsAsText = async (paths: string[]) => {
     const clean = paths.filter(Boolean);

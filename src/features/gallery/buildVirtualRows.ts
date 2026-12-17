@@ -1,4 +1,8 @@
 import { formatGroupHeading, getDateGroupKey } from "@/lib/format";
+import {
+  buildJustifiedRows,
+  computeJustifiedTargetHeight,
+} from "@/lib/justifiedLayout";
 import type { ArchiveItem, MediaItem, SubfolderNode } from "@/lib/tauri";
 import type { DateAxis, GroupGranularity } from "@/stores/appStore";
 
@@ -33,7 +37,18 @@ export type VirtualRow =
       startIndex: number;
       count: number;
     }
-  | { kind: "mediaRow"; key: string; items: Array<{ item: MediaItem; index: number }> };
+  | {
+      kind: "mediaRow";
+      key: string;
+      items: Array<{ item: MediaItem; index: number }>;
+    }
+  | {
+      kind: "justifiedRow";
+      key: string;
+      mediaHeight: number;
+      rowHeight: number;
+      items: Array<{ item: MediaItem; index: number; width: number }>;
+    };
 
 export interface ScrubberStop {
   rowIndex: number;
@@ -53,6 +68,10 @@ export interface BuildRowsParams {
   archives: ArchiveItem[];
   collapsedSections: CollapsedSections;
   columnCount: number;
+  justified?: boolean;
+  containerWidth?: number;
+  gapPx?: number;
+  captionExtra?: number;
   groupByDate: boolean;
   dateAxis: DateAxis;
   granularity: GroupGranularity;
@@ -75,6 +94,10 @@ export function buildVirtualRows(params: BuildRowsParams): {
     archives,
     collapsedSections,
     columnCount,
+    justified = false,
+    containerWidth = 0,
+    gapPx = 4,
+    captionExtra = 0,
     groupByDate,
     dateAxis,
     granularity,
@@ -138,7 +161,33 @@ export function buildVirtualRows(params: BuildRowsParams): {
     }
   }
 
+  const useJustified = justified && containerWidth > 0;
+  const justifiedTargetHeight = useJustified
+    ? computeJustifiedTargetHeight(containerWidth)
+    : 0;
+
   if (!groupByDate) {
+    if (useJustified) {
+      const entries = items.map((item, index) => ({ item, index }));
+      const jRows = buildJustifiedRows(
+        entries,
+        containerWidth,
+        justifiedTargetHeight,
+        gapPx,
+        captionExtra,
+      );
+      jRows.forEach((jr, rowIdx) => {
+        rows.push({
+          kind: "justifiedRow",
+          key: `jrow-flat-${rowIdx}`,
+          mediaHeight: jr.mediaHeight,
+          rowHeight: jr.rowHeight,
+          items: jr.items,
+        });
+      });
+      return { rows, scrubberStops };
+    }
+
     for (let i = 0; i < items.length; i += cols) {
       const end = Math.min(i + cols, items.length);
       const slice: Array<{ item: MediaItem; index: number }> = [];
@@ -202,12 +251,31 @@ export function buildVirtualRows(params: BuildRowsParams): {
       shortLabel,
     });
 
-    for (let i = 0; i < group.items.length; i += cols) {
-      rows.push({
-        kind: "mediaRow",
-        key: `m-${group.key}-${groupIdx}-${i}`,
-        items: group.items.slice(i, i + cols),
+    if (useJustified) {
+      const jRows = buildJustifiedRows(
+        group.items,
+        containerWidth,
+        justifiedTargetHeight,
+        gapPx,
+        captionExtra,
+      );
+      jRows.forEach((jr, rowIdx) => {
+        rows.push({
+          kind: "justifiedRow",
+          key: `jrow-${group.key}-${groupIdx}-${rowIdx}`,
+          mediaHeight: jr.mediaHeight,
+          rowHeight: jr.rowHeight,
+          items: jr.items,
+        });
       });
+    } else {
+      for (let i = 0; i < group.items.length; i += cols) {
+        rows.push({
+          kind: "mediaRow",
+          key: `m-${group.key}-${groupIdx}-${i}`,
+          items: group.items.slice(i, i + cols),
+        });
+      }
     }
   });
 

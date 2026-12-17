@@ -1000,6 +1000,15 @@ pub fn fast_index_folder(
     folder_id: &str,
     folder_path: &Path,
 ) -> Result<ScanSummary, String> {
+    if !folder_path.exists() || !folder_path.is_dir() {
+        return Ok(ScanSummary {
+            folder_id: folder_id.to_string(),
+            total_files: 0,
+            upserted: 0,
+            removed: 0,
+        });
+    }
+
     let mut conn = open_connection(db_path).map_err(|e| e.to_string())?;
 
     let mut existing: HashMap<String, (String, i64, i64)> = HashMap::new();
@@ -1689,5 +1698,41 @@ mod tests {
         sort_loose_media_items(&mut fallback, None);
         let fallback_names: Vec<&str> = fallback.iter().map(|it| it.name.as_str()).collect();
         assert_eq!(fallback_names, vec!["clip.mp4", "img_2.png", "img_10.jpg"]);
+    }
+
+    #[test]
+    fn test_fast_index_folder_offline_preserves_existing_items() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("gallery_pc_offline_idx_{unique}"));
+        let media_dir = root.join("drive_root");
+        fs::create_dir_all(&media_dir).unwrap();
+        fs::write(media_dir.join("stay.jpg"), vec![0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+
+        let db_path = root.join("test.db");
+        crate::db::init_db(&db_path).unwrap();
+        let wf = {
+            let conn = open_connection(&db_path).unwrap();
+            crate::db::add_watched_folder(&conn, &media_dir.to_string_lossy()).unwrap()
+        };
+
+        let first = fast_index_folder(&db_path, &wf.id, &media_dir).unwrap();
+        assert_eq!(first.total_files, 1);
+
+        // Simulate drive offline / unmounted without deleting library rows
+        fs::remove_dir_all(&media_dir).unwrap();
+        let offline = fast_index_folder(&db_path, &wf.id, &media_dir).unwrap();
+        assert_eq!(offline.removed, 0);
+        assert_eq!(offline.total_files, 0);
+
+        let count: i64 = open_connection(&db_path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM media_items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

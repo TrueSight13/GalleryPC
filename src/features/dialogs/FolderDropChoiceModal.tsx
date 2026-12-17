@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { FolderInput, FolderOpen, Monitor, X } from "lucide-react";
 import { useT } from "@/i18n";
+import { isSameDrive } from "@/lib/pathSelection";
 import { useGalleryStore } from "@/stores/galleryStore";
 
 export function FolderDropChoiceModal() {
@@ -37,12 +38,6 @@ export function FolderDropChoiceModal() {
     pending.folderPaths.length > 1
       ? `${firstName} (+${pending.folderPaths.length - 1})`
       : firstName;
-
-  const isSameDrive = (srcPath: string, dstPath: string): boolean => {
-    const m1 = /^([a-zA-Z]):/.exec(srcPath.trim());
-    const m2 = /^([a-zA-Z]):/.exec(dstPath.trim());
-    return !!m1 && !!m2 && m1[1].toLowerCase() === m2[1].toLowerCase();
-  };
 
   const willMove =
     !pending.isThisPcTarget && !!pending.targetDir

@@ -26,9 +26,15 @@ pub enum ExplorerFolderOrder {
     SortColumn { key: ExplorerSortKey, asc: bool },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DragDropOutcome {
+    pub dropped: bool,
+    pub effect: &'static str,
+}
+
 #[cfg(windows)]
 mod imp {
-    use super::{ExplorerFolderOrder, ExplorerSortKey, ShellMediaProps};
+    use super::{DragDropOutcome, ExplorerFolderOrder, ExplorerSortKey, ShellMediaProps};
     use image::codecs::jpeg::JpegEncoder;
     use image::imageops::FilterType;
     use image::{ColorType, DynamicImage, RgbImage};
@@ -56,7 +62,7 @@ mod imp {
         DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
     };
     use windows::Win32::System::Ole::{
-        DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize, DROPEFFECT,
+        DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize, ReleaseStgMedium, DROPEFFECT,
         DROPEFFECT_COPY as OLE_DROPEFFECT_COPY, DROPEFFECT_MOVE as OLE_DROPEFFECT_MOVE,
     };
     use windows::Win32::System::Registry::{
@@ -69,7 +75,7 @@ mod imp {
         OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows::Win32::System::Memory::{
-        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+        GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
     };
     use windows::Win32::System::Variant::PSTF_UTC;
     use windows::Win32::UI::Shell::PropertiesSystem::{
@@ -994,9 +1000,60 @@ mod imp {
         Ok(data_object)
     }
 
-    pub fn start_file_drag(paths: &[String]) -> Result<String, String> {
+    unsafe fn read_data_object_dword(data_object: &IDataObject, format_name: &str) -> Option<u32> {
+        let wide_name = to_wide_null(OsStr::new(format_name));
+        let cf = RegisterClipboardFormatW(PCWSTR(wide_name.as_ptr()));
+        if cf == 0 {
+            return None;
+        }
+        let fmt = FORMATETC {
+            cfFormat: cf as u16,
+            ptd: null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        let mut med = data_object.GetData(&fmt).ok()?;
+        let mut out = None;
+        if med.tymed == TYMED_HGLOBAL.0 as u32 {
+            let hglobal = med.u.hGlobal;
+            if !hglobal.0.is_null() && GlobalSize(hglobal) >= size_of::<u32>() {
+                let ptr = GlobalLock(hglobal) as *const u32;
+                if !ptr.is_null() {
+                    out = Some(*ptr);
+                    let _ = GlobalUnlock(hglobal);
+                }
+            }
+        }
+        ReleaseStgMedium(&mut med);
+        out
+    }
+
+    fn resolve_drag_drop_effect(
+        hr_is_drop: bool,
+        out_effect: u32,
+        performed: Option<u32>,
+        logical_performed: Option<u32>,
+    ) -> &'static str {
+        if !hr_is_drop {
+            return "none";
+        }
+        let combined = out_effect | performed.unwrap_or(0) | logical_performed.unwrap_or(0);
+        if (combined & DROPEFFECT_MOVE) != 0 {
+            "move"
+        } else if (combined & DROPEFFECT_COPY) != 0 {
+            "copy"
+        } else {
+            "none"
+        }
+    }
+
+    pub fn start_file_drag(paths: &[String]) -> Result<DragDropOutcome, String> {
         if paths.is_empty() {
-            return Ok("none".to_string());
+            return Ok(DragDropOutcome {
+                dropped: false,
+                effect: "none",
+            });
         }
 
         unsafe {
@@ -1044,14 +1101,23 @@ mod imp {
         };
 
         if hr == DRAGDROP_S_DROP {
-            if (out_effect & OLE_DROPEFFECT_MOVE).0 != 0 {
-                return Ok("move".to_string());
-            }
-            if (out_effect & OLE_DROPEFFECT_COPY).0 != 0 {
-                return Ok("copy".to_string());
-            }
+            let performed = unsafe { read_data_object_dword(&data_object, "Performed DropEffect") };
+            let logical_performed =
+                unsafe { read_data_object_dword(&data_object, "Logical Performed DropEffect") };
+            return Ok(DragDropOutcome {
+                dropped: true,
+                effect: resolve_drag_drop_effect(
+                    true,
+                    out_effect.0,
+                    performed,
+                    logical_performed,
+                ),
+            });
         }
-        Ok("none".to_string())
+        Ok(DragDropOutcome {
+            dropped: false,
+            effect: "none",
+        })
     }
 
     pub fn print_file(path: &str) -> Result<(), String> {
@@ -1435,7 +1501,7 @@ mod imp {
             String::from_utf16_lossy(&buf_last[..len_last]),
             r"C:\NonExistentGalleryPcTest\img_4999.jpg"
         );
-        unsafe { windows::Win32::System::Ole::ReleaseStgMedium(&mut med) };
+        unsafe { ReleaseStgMedium(&mut med) };
 
         if let Some((hbmp, size)) = build_drag_preview_bitmap(&paths) {
             let mut shdi = SHDRAGIMAGE {
@@ -1462,6 +1528,63 @@ mod imp {
             }
             assert!(res.is_ok(), "IDragSourceHelper failed: {res:?}");
         }
+    }
+    #[cfg(test)]
+    pub(super) fn verify_resolve_drag_drop_effect_and_performed_drop_effect() {
+        assert_eq!(
+            resolve_drag_drop_effect(true, 0, Some(DROPEFFECT_MOVE), None),
+            "move"
+        );
+        assert_eq!(
+            resolve_drag_drop_effect(true, 0, None, Some(DROPEFFECT_MOVE)),
+            "move"
+        );
+        assert_eq!(
+            resolve_drag_drop_effect(true, DROPEFFECT_COPY, None, None),
+            "copy"
+        );
+        assert_eq!(
+            resolve_drag_drop_effect(false, DROPEFFECT_MOVE, Some(DROPEFFECT_MOVE), None),
+            "none"
+        );
+
+        let _com = init_com_sta();
+        let paths = vec![r"C:\NonExistentGalleryPcTest\img_0.jpg".to_string()];
+        let data_obj = build_file_drag_data_object(&paths).unwrap();
+        let wide_name = to_wide_null(OsStr::new("Performed DropEffect"));
+        let cf = unsafe { RegisterClipboardFormatW(PCWSTR(wide_name.as_ptr())) };
+        assert_ne!(cf, 0);
+
+        let effect_mem: HGLOBAL =
+            unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size_of::<u32>()) }.unwrap();
+        let effect_ptr = unsafe { GlobalLock(effect_mem) } as *mut u32;
+        assert!(!effect_ptr.is_null());
+        unsafe {
+            *effect_ptr = DROPEFFECT_MOVE;
+            let _ = GlobalUnlock(effect_mem);
+        }
+        let fmt = FORMATETC {
+            cfFormat: cf as u16,
+            ptd: null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        let med = STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 { hGlobal: effect_mem },
+            pUnkForRelease: ManuallyDrop::new(None),
+        };
+        if let Err(e) = unsafe { data_obj.SetData(&fmt, &med, true) } {
+            unsafe {
+                let _ = GlobalFree(effect_mem);
+            }
+            panic!("SetData Performed DropEffect failed: {e}");
+        }
+        assert_eq!(
+            unsafe { read_data_object_dword(&data_obj, "Performed DropEffect") },
+            Some(DROPEFFECT_MOVE)
+        );
     }
 }
 
@@ -1505,7 +1628,7 @@ mod imp {
     pub fn set_desktop_wallpaper(_path: &str) -> Result<(), String> {
         Err("Wallpaper unavailable on non-Windows".to_string())
     }
-    pub fn start_file_drag(_paths: &[String]) -> Result<String, String> {
+    pub fn start_file_drag(_paths: &[String]) -> Result<super::DragDropOutcome, String> {
         Err("Native OLE drag unavailable on non-Windows".to_string())
     }
     pub fn print_file(_path: &str) -> Result<(), String> {
@@ -1523,68 +1646,6 @@ mod imp {
     ) -> Option<super::ExplorerFolderOrder> {
         None
     }
-
-    #[cfg(test)]
-    pub(super) fn verify_fast_drag_data_object_5000_paths() {
-        let _com = init_com_sta();
-        let paths: Vec<String> = (0..5000)
-            .map(|i| format!(r"C:\NonExistentGalleryPcTest\img_{i}.jpg"))
-            .collect();
-
-        let data_obj = build_file_drag_data_object(&paths).unwrap();
-        let fmt = FORMATETC {
-            cfFormat: CF_HDROP_FORMAT as u16,
-            ptd: null_mut(),
-            dwAspect: DVASPECT_CONTENT.0,
-            lindex: -1,
-            tymed: TYMED_HGLOBAL.0 as u32,
-        };
-        let mut med = unsafe { data_obj.GetData(&fmt) }.expect("CF_HDROP GetData");
-        assert_eq!(med.tymed, TYMED_HGLOBAL.0 as u32);
-        let hdrop = HDROP(unsafe { med.u.hGlobal.0 });
-        let count = unsafe { DragQueryFileW(hdrop, 0xFFFFFFFF, None) };
-        assert_eq!(count, 5000);
-
-        let mut buf0 = [0u16; 260];
-        let len0 = unsafe { DragQueryFileW(hdrop, 0, Some(&mut buf0)) } as usize;
-        assert_eq!(
-            String::from_utf16_lossy(&buf0[..len0]),
-            r"C:\NonExistentGalleryPcTest\img_0.jpg"
-        );
-        let mut buf_last = [0u16; 260];
-        let len_last = unsafe { DragQueryFileW(hdrop, 4999, Some(&mut buf_last)) } as usize;
-        assert_eq!(
-            String::from_utf16_lossy(&buf_last[..len_last]),
-            r"C:\NonExistentGalleryPcTest\img_4999.jpg"
-        );
-        unsafe { windows::Win32::System::Ole::ReleaseStgMedium(&mut med) };
-
-        if let Some((hbmp, size)) = build_drag_preview_bitmap(&paths) {
-            let mut shdi = SHDRAGIMAGE {
-                sizeDragImage: size,
-                ptOffset: POINT {
-                    x: size.cx / 2,
-                    y: size.cy / 2,
-                },
-                hbmpDragImage: hbmp,
-                crColorKey: COLORREF(0xFFFFFFFF),
-            };
-            let res = unsafe {
-                CoCreateInstance::<_, IDragSourceHelper>(
-                    &CLSID_DragDropHelper,
-                    None,
-                    CLSCTX_INPROC_SERVER,
-                )
-                .and_then(|helper| helper.InitializeFromBitmap(&mut shdi, &data_obj))
-            };
-            if res.is_err() {
-                unsafe {
-                    let _ = DeleteObject(HGDIOBJ(hbmp.0));
-                }
-            }
-            assert!(res.is_ok(), "IDragSourceHelper failed: {res:?}");
-        }
-    }
 }
 
 pub use imp::*;
@@ -1594,5 +1655,10 @@ mod tests {
     #[test]
     fn test_build_file_drag_data_object_5000_paths_and_drag_helper() {
         super::imp::verify_fast_drag_data_object_5000_paths();
+    }
+
+    #[test]
+    fn test_resolve_drag_drop_effect_and_performed_drop_effect() {
+        super::imp::verify_resolve_drag_drop_effect_and_performed_drop_effect();
     }
 }

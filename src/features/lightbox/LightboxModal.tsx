@@ -1420,34 +1420,61 @@ export function LightboxModal() {
         {showInfo && <LightboxInfoDrawer item={item} language={language} />}
       </div>
 
-      {/* Optional Bottom Filmstrip (hidden by default; toggle with F or ⋮ menu) */}
-      {showFilmstrip && chromeVisible && items.length > 1 && (
-        <div
-          ref={filmstripRef}
-          className="z-20 flex h-18 shrink-0 items-center gap-1.5 overflow-x-auto border-t border-neutral-200/80 bg-[#F7F7F8]/95 px-4 py-2 dark:border-[#3D3D3D] dark:bg-[#161618]/95"
-        >
-          {items.map((it, idx) => (
-            <button
-              key={it.id}
-              type="button"
-              data-film-idx={idx}
-              onClick={() => setLightboxIndex(idx)}
-              className={`relative h-12 w-12 shrink-0 overflow-hidden rounded-[4px] transition ${
-                idx === lightboxIndex
-                  ? "ring-2 ring-[#0072DE] scale-105"
-                  : "opacity-60 hover:opacity-100"
-              }`}
-            >
-              <ThumbImage
-                path={it.path}
-                mtime={it.modifiedAt}
-                size={it.size}
-                mediaType={it.mediaType}
-              />
-            </button>
-          ))}
-        </div>
-      )}
+      {/* Optional Bottom Filmstrip (hidden by default; toggle with F or ⋮ menu; windowed to keep 25k+ folders fast) */}
+      {showFilmstrip && chromeVisible && items.length > 1 && (() => {
+        const halfWindow = 40;
+        const startIdx = Math.max(0, lightboxIndex - halfWindow);
+        const endIdx = Math.min(items.length, lightboxIndex + halfWindow + 1);
+        const visibleSlice = items.slice(startIdx, endIdx);
+        return (
+          <div
+            ref={filmstripRef}
+            className="z-20 flex h-18 shrink-0 items-center gap-1.5 overflow-x-auto border-t border-neutral-200/80 bg-[#F7F7F8]/95 px-4 py-2 dark:border-[#3D3D3D] dark:bg-[#161618]/95"
+          >
+            {startIdx > 0 && (
+              <button
+                type="button"
+                onClick={() => setLightboxIndex(Math.max(0, startIdx - 1))}
+                className="flex h-12 shrink-0 items-center rounded-[4px] bg-black/[0.06] px-2 font-mono text-[11px] font-medium text-neutral-600 hover:bg-black/[0.12] dark:bg-white/10 dark:text-neutral-300 dark:hover:bg-white/20"
+              >
+                +{startIdx}
+              </button>
+            )}
+            {visibleSlice.map((it, localIdx) => {
+              const idx = startIdx + localIdx;
+              return (
+                <button
+                  key={it.id}
+                  type="button"
+                  data-film-idx={idx}
+                  onClick={() => setLightboxIndex(idx)}
+                  className={`relative h-12 w-12 shrink-0 overflow-hidden rounded-[4px] transition ${
+                    idx === lightboxIndex
+                      ? "ring-2 ring-[#0072DE] scale-105"
+                      : "opacity-60 hover:opacity-100"
+                  }`}
+                >
+                  <ThumbImage
+                    path={it.path}
+                    mtime={it.modifiedAt}
+                    size={it.size}
+                    mediaType={it.mediaType}
+                  />
+                </button>
+              );
+            })}
+            {endIdx < items.length && (
+              <button
+                type="button"
+                onClick={() => setLightboxIndex(Math.min(items.length - 1, endIdx))}
+                className="flex h-12 shrink-0 items-center rounded-[4px] bg-black/[0.06] px-2 font-mono text-[11px] font-medium text-neutral-600 hover:bg-black/[0.12] dark:bg-white/10 dark:text-neutral-300 dark:hover:bg-white/20"
+              >
+                +{items.length - endIdx}
+              </button>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Right-Click Context Menu inside Lightbox */}
       {ctxMenu && (

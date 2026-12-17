@@ -81,36 +81,12 @@ const FolderTreeNode = memo(function FolderTreeNode({
     useGalleryStore((s) => s.folderDrag !== null) || isAnyLiveReordering;
   const isLiveDraggingSelf = liveDragDy !== null;
   const toggleFolderExpanded = useGalleryStore((s) => s.toggleFolderExpanded);
-  const moveOrCopyPaths = useGalleryStore((s) => s.moveOrCopyPaths);
   const setContextMenu = useGalleryStore((s) => s.setContextMenu);
-  const showToast = useGalleryStore((s) => s.showToast);
 
-  const [dragOver, setDragOver] = useState(false);
-
-  const isDropActive = dragOver || isNativeDropOver;
+  const isDropActive = isNativeDropOver;
   const hasLoadedChildren = childrenRaw !== undefined;
   const children: SubfolderNode[] = childrenRaw ?? EMPTY_SUBFOLDERS;
   const canExpand = hasLoadedChildren ? children.length > 0 : hasChildrenHint;
-
-  const handleDrop = async (e: React.DragEvent) => {
-    e.preventDefault();
-    setDragOver(false);
-    const raw = e.dataTransfer.getData("application/x-gallerypc-paths");
-    if (!raw) return;
-    try {
-      const sourcePaths = JSON.parse(raw) as string[];
-      if (!Array.isArray(sourcePaths) || sourcePaths.length === 0) return;
-      const isMove = !e.ctrlKey;
-      await moveOrCopyPaths(sourcePaths, path, isMove);
-      const msg = (isMove ? t.toasts.moved : t.toasts.copiedFiles).replace(
-        "{count}",
-        String(sourcePaths.length),
-      );
-      showToast(msg);
-    } catch (err) {
-      showToast(String(err), "error");
-    }
-  };
 
   return (
     <div>
@@ -148,17 +124,6 @@ const FolderTreeNode = memo(function FolderTreeNode({
             },
           });
         }}
-        onDragOver={(e) => {
-          if (
-            e.dataTransfer.types.includes("application/x-gallerypc-paths")
-          ) {
-            e.preventDefault();
-            e.dataTransfer.dropEffect = e.ctrlKey ? "copy" : "move";
-            setDragOver(true);
-          }
-        }}
-        onDragLeave={() => setDragOver(false)}
-        onDrop={handleDrop}
         title={isDropActive ? t.sidebar.dropToMoveHint : path}
         style={{
           paddingLeft: `${26 + depth * 14}px`,

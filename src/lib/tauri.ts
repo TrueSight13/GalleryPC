@@ -109,7 +109,7 @@ export interface PasteResult {
 }
 
 const FALLBACK_APP_INFO: AppInfo = {
-  appVersion: "1.1.0",
+  appVersion: "—",
   dbPath: "N/A (browser preview)",
   thumbCacheDir: "N/A (browser preview)",
   os: "windows",

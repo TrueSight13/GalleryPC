@@ -60,14 +60,6 @@ fn rescan_affected_roots_by_path(
     Ok(())
 }
 
-fn rescan_affected_roots(
-    state: &AppState,
-    app: &AppHandle,
-    paths: &[String],
-) -> Result<(), String> {
-    rescan_affected_roots_by_path(&state.db_path, app, paths)
-}
-
 #[tauri::command]
 pub fn get_app_info(state: State<'_, AppState>) -> Result<AppInfo, String> {
     Ok(AppInfo {
@@ -458,7 +450,7 @@ pub async fn win_start_file_drag(
     if paths.is_empty() {
         return Ok("none".to_string());
     }
-    let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<win32::DragDropOutcome, String>>();
     let drag_paths = paths.clone();
     app.run_on_main_thread(move || {
         let res = win32::start_file_drag(&drag_paths);
@@ -466,19 +458,69 @@ pub async fn win_start_file_drag(
     })
     .map_err(|e| format!("Failed to schedule native drag on UI thread: {e}"))?;
 
-    let effect = tauri::async_runtime::spawn_blocking(move || {
-        rx.recv()
-            .unwrap_or_else(|_| Ok("none".to_string()))
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        rx.recv().unwrap_or_else(|_| {
+            Ok(win32::DragDropOutcome {
+                dropped: false,
+                effect: "none",
+            })
+        })
     })
     .await
     .map_err(|e| e.to_string())??;
 
-    if effect == "move" {
-        let _ = rescan_affected_roots(&state, &app, &paths);
-        let _ = app.emit("library-updated", ());
+    if outcome.dropped {
+        let db_path = state.db_path.clone();
+        let app_bg = app.clone();
+        let is_move = outcome.effect == "move";
+        // shortcut: checks dragged paths up to 3s after drop (capped at 500 tracked paths when effect != "move"); extend or hook shell file ops if slow multi-GB cross-drive moves need longer tracking
+        let mut remaining: Vec<String> = if is_move {
+            paths
+        } else {
+            paths.into_iter().take(500).collect()
+        };
+        let _ = std::thread::Builder::new()
+            .name("drag-out-reconcile".to_string())
+            .spawn(move || {
+                let delays: &[u64] = if is_move {
+                    &[0, 250, 500, 750, 1500]
+                } else {
+                    &[0, 250, 750]
+                };
+                let mut all_missing: Vec<String> = Vec::new();
+                for &delay_ms in delays {
+                    if remaining.is_empty() {
+                        break;
+                    }
+                    if delay_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    }
+                    let mut newly_missing = Vec::new();
+                    let mut still_present = Vec::new();
+                    for p in remaining.drain(..) {
+                        if !Path::new(&p).exists() {
+                            newly_missing.push(p);
+                        } else {
+                            still_present.push(p);
+                        }
+                    }
+                    remaining = still_present;
+                    if !newly_missing.is_empty() {
+                        if let Ok(mut conn) = db::open_connection(&db_path) {
+                            let _ = db::remove_paths_from_index(&mut conn, &newly_missing);
+                        }
+                        let _ = app_bg.emit("library-updated", ());
+                        all_missing.extend(newly_missing);
+                    }
+                }
+                if !all_missing.is_empty() {
+                    let _ = rescan_affected_roots_by_path(&db_path, &app_bg, &all_missing);
+                    let _ = app_bg.emit("library-updated", ());
+                }
+            });
     }
 
-    Ok(effect)
+    Ok(outcome.effect.to_string())
 }
 
 #[tauri::command]
@@ -500,11 +542,12 @@ pub async fn query_temp_folder(query: MediaQuery) -> Result<MediaQueryResult, St
 }
 
 #[tauri::command]
-pub fn get_viewer_files(state: State<'_, AppState>) -> Vec<String> {
+pub fn get_viewer_files(window: tauri::WebviewWindow, state: State<'_, AppState>) -> Vec<String> {
     state
         .viewer_batch
         .lock()
-        .map(|g| g.current_paths.clone())
+        .ok()
+        .and_then(|g| g.window_paths.get(window.label()).cloned())
         .unwrap_or_default()
 }
 

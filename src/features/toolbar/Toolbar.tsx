@@ -100,9 +100,11 @@ function DensityIcon({ cols }: { cols: number }) {
     );
   }
   return (
-    <svg viewBox="0 0 16 16" className="h-[18px] w-[18px] fill-none stroke-current stroke-[1.5]">
-      <rect x="2" y="2" width="12" height="5.2" rx="1" />
-      <rect x="2" y="8.8" width="12" height="5.2" rx="1" />
+    <svg viewBox="0 0 16 16" className="h-[18px] w-[18px] fill-none stroke-current stroke-[1.4]">
+      <rect x="1.5" y="2" width="7.2" height="5" rx="0.8" />
+      <rect x="10.5" y="2" width="4" height="5" rx="0.8" />
+      <rect x="1.5" y="9" width="4.2" height="5" rx="0.8" />
+      <rect x="7.5" y="9" width="7" height="5" rx="0.8" />
     </svg>
   );
 }
@@ -867,7 +869,7 @@ export function Toolbar() {
                 className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium text-neutral-800 hover:bg-white/70 dark:text-neutral-100 dark:hover:bg-white/10"
               >
                 <Copy className="h-4 w-4" />
-                <span>Copy</span>
+                <span>{t.actions.copyShort}</span>
               </button>
               <button
                 type="button"
@@ -880,7 +882,7 @@ export function Toolbar() {
                 className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium text-neutral-800 hover:bg-white/70 dark:text-neutral-100 dark:hover:bg-white/10"
               >
                 <Scissors className="h-4 w-4" />
-                <span>Cut</span>
+                <span>{t.actions.cutShort}</span>
               </button>
               <button
                 type="button"
@@ -916,7 +918,7 @@ export function Toolbar() {
                 className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium text-rose-600 hover:bg-rose-500/15 dark:text-rose-400"
               >
                 <Trash2 className="h-4 w-4" />
-                <span>Delete</span>
+                <span>{t.actions.deleteShort}</span>
               </button>
               <button
                 type="button"
@@ -924,7 +926,7 @@ export function Toolbar() {
                 className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-neutral-500 hover:bg-white/60 dark:text-neutral-400 dark:hover:bg-white/10"
               >
                 <X className="h-4 w-4" />
-                <span>Clear</span>
+                <span>{t.actions.clearSelection}</span>
               </button>
             </div>
           </div>
@@ -938,7 +940,11 @@ export function Toolbar() {
                 key={preset.cols}
                 type="button"
                 onClick={() => setColumnCount(preset.cols)}
-                title={`${preset.cols} ${t.toolbar.columns}`}
+                title={
+                  preset.cols === 3
+                    ? "Justified (4)"
+                    : `${preset.cols} ${t.toolbar.columns}`
+                }
                 className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${
                   isActive
                     ? "text-[#0072DE] dark:text-blue-400"

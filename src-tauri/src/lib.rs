@@ -1,7 +1,7 @@
 use percent_encoding::percent_decode_str;
 use serde::Serialize;
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
@@ -26,10 +26,12 @@ pub struct LaunchTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct ViewerBatchState {
+    pub next_id: u64,
+    pub active_batch_window: Option<String>,
     pub pending_paths: Vec<String>,
     pub batch_open: bool,
     pub generation: u64,
-    pub current_paths: Vec<String>,
+    pub window_paths: HashMap<String, Vec<String>>,
 }
 
 /// Shared application state managed by Tauri.
@@ -138,22 +140,105 @@ pub fn ensure_main_window(app: &AppHandle) {
     }
 }
 
-pub fn ensure_viewer_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("viewer") {
-        focus_window(&win);
-        return;
-    }
+const VIEWER_DEFAULT_WIDTH: f64 = 1200.0;
+const VIEWER_DEFAULT_HEIGHT: f64 = 800.0;
+const VIEWER_CASCADE_STEP: f64 = 32.0;
 
-    let builder = WebviewWindowBuilder::new(
+fn find_existing_single_file_viewer(
+    window_paths: &HashMap<String, Vec<String>>,
+    incoming: &[String],
+) -> Option<String> {
+    if incoming.len() != 1 {
+        return None;
+    }
+    let target_key = db::normalize_path_key(&incoming[0]);
+    window_paths.iter().find_map(|(label, paths)| {
+        if paths.len() == 1 && db::normalize_path_key(&paths[0]) == target_key {
+            Some(label.clone())
+        } else {
+            None
+        }
+    })
+}
+
+fn compute_cascade_position(
+    prev_logical_pos: (f64, f64),
+    win_size: (f64, f64),
+    work_area: (f64, f64, f64, f64),
+) -> (f64, f64) {
+    let next_x = prev_logical_pos.0 + VIEWER_CASCADE_STEP;
+    let next_y = prev_logical_pos.1 + VIEWER_CASCADE_STEP;
+    if next_x + win_size.0 > work_area.0 + work_area.2
+        || next_y + win_size.1 > work_area.1 + work_area.3
+    {
+        (work_area.0 + 48.0, work_area.1 + 48.0)
+    } else {
+        (next_x, next_y)
+    }
+}
+
+fn viewer_window_title(paths: &[String]) -> String {
+    if paths.len() == 1 {
+        if let Some(name) = Path::new(&paths[0]).file_name() {
+            let s = name.to_string_lossy();
+            if !s.is_empty() {
+                return format!("{s} - GalleryPC");
+            }
+        }
+    }
+    "GalleryPC".to_string()
+}
+
+pub fn create_viewer_window(
+    app: &AppHandle,
+    label: &str,
+    title: &str,
+    prev_label: Option<&str>,
+) {
+    let mut builder = WebviewWindowBuilder::new(
         app,
-        "viewer",
+        label,
         WebviewUrl::App("index.html?window=viewer".into()),
     )
-    .title("GalleryPC")
-    .inner_size(1200.0, 800.0)
+    .title(title)
+    .inner_size(VIEWER_DEFAULT_WIDTH, VIEWER_DEFAULT_HEIGHT)
     .min_inner_size(720.0, 500.0)
-    .center()
     .disable_drag_drop_handler();
+
+    let cascade_pos = prev_label
+        .and_then(|pl| app.get_webview_window(pl))
+        .and_then(|prev_win| {
+            let scale = prev_win.scale_factor().ok()?;
+            if scale <= 0.0 {
+                return None;
+            }
+            let pos = prev_win.outer_position().ok()?;
+            let prev_logical = (pos.x as f64 / scale, pos.y as f64 / scale);
+            let monitor = prev_win.current_monitor().ok().flatten()?;
+            let m_scale = monitor.scale_factor();
+            if m_scale <= 0.0 {
+                return None;
+            }
+            let m_pos = monitor.position();
+            let m_size = monitor.size();
+            let work_area = (
+                m_pos.x as f64 / m_scale,
+                m_pos.y as f64 / m_scale,
+                m_size.width as f64 / m_scale,
+                m_size.height as f64 / m_scale,
+            );
+            Some(compute_cascade_position(
+                prev_logical,
+                (VIEWER_DEFAULT_WIDTH, VIEWER_DEFAULT_HEIGHT),
+                work_area,
+            ))
+        });
+
+    if let Some((nx, ny)) = cascade_pos {
+        builder = builder.position(nx, ny);
+    } else {
+        builder = builder.center();
+    }
 
     if let Ok(viewer_win) = builder.build() {
         focus_window(&viewer_win);
@@ -165,21 +250,77 @@ pub fn enqueue_viewer_files(app: &AppHandle, incoming: Vec<String>) {
         return;
     }
 
-    ensure_viewer_window(app);
+    enum EnqueueAction {
+        FocusExisting(String),
+        CreateNew {
+            label: String,
+            title: String,
+            prev_label: Option<String>,
+            paths: Vec<String>,
+            generation: u64,
+        },
+        MergedBatch {
+            label: String,
+            should_reset_title: bool,
+            generation: u64,
+        },
+    }
 
-    let (immediate_emit, my_gen) = {
+    let action = {
         let state = app.state::<AppState>();
         let mut batch = match state.viewer_batch.lock() {
             Ok(g) => g,
             Err(_) => return,
         };
 
-        let is_new_batch = !batch.batch_open;
-        if is_new_batch {
-            batch.pending_paths = incoming.clone();
-            batch.batch_open = true;
-            batch.current_paths = incoming;
+        batch
+            .window_paths
+            .retain(|label, _| app.get_webview_window(label).is_some());
+        if let Some(ref active) = batch.active_batch_window {
+            if app.get_webview_window(active).is_none() {
+                batch.active_batch_window = None;
+                batch.batch_open = false;
+            }
+        }
+
+        if !batch.batch_open {
+            // shortcut: dedupes by the viewer window's initially opened file path(s) rather than live arrow-navigated index
+            if let Some(existing_label) =
+                find_existing_single_file_viewer(&batch.window_paths, &incoming)
+            {
+                EnqueueAction::FocusExisting(existing_label)
+            } else {
+                let prev_label = batch
+                    .window_paths
+                    .keys()
+                    .max_by_key(|label| {
+                        label
+                            .strip_prefix("viewer-")
+                            .and_then(|n| n.parse::<u64>().ok())
+                            .unwrap_or(0)
+                    })
+                    .cloned();
+                batch.next_id += 1;
+                let label = format!("viewer-{}", batch.next_id);
+                let title = viewer_window_title(&incoming);
+                batch.active_batch_window = Some(label.clone());
+                batch.pending_paths = incoming.clone();
+                batch.batch_open = true;
+                batch.generation = batch.generation.wrapping_add(1);
+                batch.window_paths.insert(label.clone(), incoming.clone());
+                EnqueueAction::CreateNew {
+                    label,
+                    title,
+                    prev_label,
+                    paths: incoming,
+                    generation: batch.generation,
+                }
+            }
         } else {
+            let target_label = match batch.active_batch_window.clone() {
+                Some(l) => l,
+                None => return,
+            };
             let mut existing_keys: HashSet<String> = batch
                 .pending_paths
                 .iter()
@@ -191,22 +332,49 @@ pub fn enqueue_viewer_files(app: &AppHandle, incoming: Vec<String>) {
                     batch.pending_paths.push(p);
                 }
             }
-            batch.current_paths = batch.pending_paths.clone();
+            let updated = batch.pending_paths.clone();
+            batch.window_paths.insert(target_label.clone(), updated.clone());
+            batch.generation = batch.generation.wrapping_add(1);
+            EnqueueAction::MergedBatch {
+                label: target_label,
+                should_reset_title: updated.len() >= 2,
+                generation: batch.generation,
+            }
         }
-
-        batch.generation = batch.generation.wrapping_add(1);
-        let gen = batch.generation;
-        let emit_now = if is_new_batch {
-            Some(batch.current_paths.clone())
-        } else {
-            None
-        };
-        (emit_now, gen)
     };
 
-    if let Some(paths) = immediate_emit {
-        let _ = app.emit_to("viewer", "viewer-open-files", paths);
-    }
+    let my_gen = match action {
+        EnqueueAction::FocusExisting(existing_label) => {
+            if let Some(win) = app.get_webview_window(&existing_label) {
+                focus_window(&win);
+            }
+            return;
+        }
+        EnqueueAction::CreateNew {
+            label,
+            title,
+            prev_label,
+            paths,
+            generation,
+        } => {
+            create_viewer_window(app, &label, &title, prev_label.as_deref());
+            let _ = app.emit_to(&label, "viewer-open-files", paths);
+            generation
+        }
+        EnqueueAction::MergedBatch {
+            label,
+            should_reset_title,
+            generation,
+        } => {
+            if let Some(win) = app.get_webview_window(&label) {
+                if should_reset_title {
+                    let _ = win.set_title("GalleryPC");
+                }
+                focus_window(&win);
+            }
+            generation
+        }
+    };
 
     let app_handle = app.clone();
     std::thread::spawn(move || {
@@ -221,17 +389,28 @@ pub fn enqueue_viewer_files(app: &AppHandle, incoming: Vec<String>) {
                 return;
             }
             batch.batch_open = false;
+            let Some(target) = batch.active_batch_window.take() else {
+                return;
+            };
             let settled = batch.pending_paths.clone();
-            batch.current_paths = settled.clone();
-            if settled.len() >= 2 {
-                Some(settled)
+            if app_handle.get_webview_window(&target).is_some() {
+                batch.window_paths.insert(target.clone(), settled.clone());
+                if settled.len() >= 2 {
+                    Some((target, settled))
+                } else {
+                    None
+                }
             } else {
+                batch.window_paths.remove(&target);
                 None
             }
         };
 
-        if let Some(paths) = settled_to_emit {
-            let _ = app_handle.emit_to("viewer", "viewer-open-files", paths);
+        if let Some((target, paths)) = settled_to_emit {
+            if let Some(win) = app_handle.get_webview_window(&target) {
+                let _ = win.set_title("GalleryPC");
+            }
+            let _ = app_handle.emit_to(&target, "viewer-open-files", paths);
         }
     });
 }
@@ -390,6 +569,25 @@ pub fn run() {
 
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                let label = window.label();
+                if label == "main" {
+                    #[cfg(windows)]
+                    win32::drop_target::clear_registered_drop_targets();
+                } else if label.starts_with("viewer-") {
+                    let state = window.app_handle().state::<AppState>();
+                    let Ok(mut batch) = state.viewer_batch.lock() else {
+                        return;
+                    };
+                    batch.window_paths.remove(label);
+                    if batch.active_batch_window.as_deref() == Some(label) {
+                        batch.active_batch_window = None;
+                        batch.batch_open = false;
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info,
             commands::clear_thumbnail_cache,
@@ -477,5 +675,55 @@ mod tests {
         assert_eq!(items[1].name, "img_10.jpg");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_multi_viewer_dedup_cascade_and_title() {
+        let mut window_paths = HashMap::new();
+        window_paths.insert(
+            "viewer-1".to_string(),
+            vec![r"D:\Photos\Summer\img_1.jpg".to_string()],
+        );
+        window_paths.insert(
+            "viewer-2".to_string(),
+            vec![
+                r"D:\Photos\Summer\a.jpg".to_string(),
+                r"D:\Photos\Summer\b.jpg".to_string(),
+            ],
+        );
+
+        assert_eq!(
+            find_existing_single_file_viewer(
+                &window_paths,
+                &[r"d:\photos\summer\IMG_1.JPG".to_string()]
+            ),
+            Some("viewer-1".to_string())
+        );
+        assert_eq!(
+            find_existing_single_file_viewer(&window_paths, &[r"D:\Photos\Summer\a.jpg".to_string()]),
+            None
+        );
+        assert_eq!(
+            find_existing_single_file_viewer(&window_paths, &[r"D:\Photos\Other\img_9.jpg".to_string()]),
+            None
+        );
+
+        assert_eq!(
+            compute_cascade_position((100.0, 80.0), (1200.0, 800.0), (0.0, 0.0, 1920.0, 1080.0)),
+            (132.0, 112.0)
+        );
+        assert_eq!(
+            compute_cascade_position((700.0, 260.0), (1200.0, 800.0), (0.0, 0.0, 1920.0, 1080.0)),
+            (48.0, 48.0)
+        );
+
+        assert_eq!(
+            viewer_window_title(&[r"D:\Photos\photo.jpg".to_string()]),
+            "photo.jpg - GalleryPC"
+        );
+        assert_eq!(
+            viewer_window_title(&[r"D:\Photos\a.jpg".to_string(), r"D:\Photos\b.jpg".to_string()]),
+            "GalleryPC"
+        );
     }
 }

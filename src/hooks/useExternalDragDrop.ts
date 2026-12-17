@@ -9,6 +9,7 @@ import {
   isTauriEnv,
   type WebSaveResult,
 } from "@/lib/tauri";
+import { getParentDir, isSameDrive } from "@/lib/pathSelection";
 import { useAppStore } from "@/stores/appStore";
 import { useGalleryStore } from "@/stores/galleryStore";
 
@@ -40,28 +41,6 @@ function findDropAttributeAt(
     }
   }
   return null;
-}
-
-function getParentDir(p: string): string {
-  const trimmed = p.replace(/[\\/]+$/, "");
-  const idx = Math.max(trimmed.lastIndexOf("\\"), trimmed.lastIndexOf("/"));
-  return idx > 0 ? trimmed.slice(0, idx) : "";
-}
-
-function isSameDrive(srcPath: string, dstPath: string): boolean {
-  const m1 = /^([a-zA-Z]):/.exec(srcPath.trim());
-  const m2 = /^([a-zA-Z]):/.exec(dstPath.trim());
-  return !!m1 && !!m2 && m1[1].toLowerCase() === m2[1].toLowerCase();
-}
-
-function isInternalHtmlDrag(dt: DataTransfer | null): boolean {
-  if (!dt) return false;
-  return (
-    dt.types.includes("application/x-gallerypc-paths") ||
-    dt.types.includes("application/x-gallerypc-thispc-folder") ||
-    dt.types.includes("application/x-gallerypc-pin-folder") ||
-    dt.types.includes("application/x-gallerypc-pin-reorder")
-  );
 }
 
 function extractBrowserUrl(dt: DataTransfer): string | null {
@@ -204,7 +183,7 @@ export function useExternalDragDrop(): boolean {
 
     const onWindowDragOver = (e: DragEvent) => {
       const dt = e.dataTransfer;
-      if (!dt || isInternalHtmlDrag(dt) || internalDragActiveRef.current) return;
+      if (!dt || internalDragActiveRef.current) return;
       if (
         dt.types.includes("text/uri-list") ||
         dt.types.includes("text/html") ||
@@ -217,7 +196,7 @@ export function useExternalDragDrop(): boolean {
 
     const onWindowDrop = (e: DragEvent) => {
       const dt = e.dataTransfer;
-      if (!dt || isInternalHtmlDrag(dt) || internalDragActiveRef.current) return;
+      if (!dt || internalDragActiveRef.current) return;
       const targetEl = (e.target as HTMLElement | null)?.closest?.(
         "[data-drop-folder-path]",
       );
@@ -474,7 +453,7 @@ export function useExternalDragDrop(): boolean {
             const destNorm = destDir.replace(/[\\/]+$/, "").toLowerCase();
             const validPaths = paths.filter((p) => {
               const pNorm = p.replace(/[\\/]+$/, "").toLowerCase();
-              const parentNorm = getParentDir(p).toLowerCase();
+              const parentNorm = (getParentDir(p) ?? "").toLowerCase();
               return pNorm !== destNorm && parentNorm !== destNorm;
             });
             if (validPaths.length === 0) return;

@@ -1,5 +1,4 @@
 import { useEffect } from "react";
-import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ActionModals } from "@/features/dialogs/ActionModals";
 import { ContextMenu } from "@/features/gallery/ContextMenu";
@@ -33,13 +32,15 @@ export function ViewerApp() {
     if (!isTauriEnv()) return;
 
     let unlistenViewer: (() => void) | undefined;
-    void listen<string[]>("viewer-open-files", (event) => {
-      if (Array.isArray(event.payload) && event.payload.length > 0) {
-        void openLooseFiles(event.payload);
-      }
-    }).then((fn) => {
-      unlistenViewer = fn;
-    });
+    void getCurrentWindow()
+      .listen<string[]>("viewer-open-files", (event) => {
+        if (Array.isArray(event.payload) && event.payload.length > 0) {
+          void openLooseFiles(event.payload);
+        }
+      })
+      .then((fn) => {
+        unlistenViewer = fn;
+      });
 
     return () => {
       unlistenViewer?.();

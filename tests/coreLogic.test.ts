@@ -10,6 +10,10 @@ import {
   rewritePathPrefix,
   computeRangeSelection,
 } from "../src/lib/pathSelection.ts";
+import {
+  buildJustifiedRows,
+  computeJustifiedTargetHeight,
+} from "../src/lib/justifiedLayout.ts";
 
 function makeCandidates(names: string[]): TypeAheadCandidate[] {
   return names.map((name, i) => ({
@@ -132,4 +136,51 @@ test("computeRangeSelection extends and shrinks cleanly while preserving anchorP
   assert.deepEqual([...r3.selectedPaths], ["p0", "p1"]);
   assert.equal(r3.anchorPath, "p1");
   assert.equal(r3.focusPath, "p0");
+});
+
+test("buildJustifiedRows aligns rows left-to-right, preserves trailing row height, and supports arrow navigation", () => {
+  const entries = [
+    { item: { path: "D:\\tall.jpg", name: "tall.jpg", width: 100, height: 1000 }, index: 0 }, // clamped 0.45
+    { item: { path: "D:\\wide.jpg", name: "wide.jpg", width: 1000, height: 100 }, index: 1 }, // clamped 2.8
+    { item: { path: "D:\\sq1.jpg", name: "sq1.jpg", width: 400, height: 400 }, index: 2 },   // 1.0
+    { item: { path: "D:\\sq2.jpg", name: "sq2.jpg", width: 400, height: 400 }, index: 3 },   // trailing 1.0
+  ];
+  const containerWidth = 1000;
+  const targetRowHeight = 250;
+  const gapPx = 4;
+  const jRows = buildJustifiedRows(entries as never, containerWidth, targetRowHeight, gapPx, 0);
+  assert.equal(computeJustifiedTargetHeight(1120), 280);
+  assert.equal(computeJustifiedTargetHeight(1400), 300);
+  assert.equal(jRows.length, 2);
+
+  // Full justified row 0 sums items + gaps to exact containerWidth and preserves order
+  assert.deepEqual(
+    jRows[0].items.map((it) => it.index),
+    [0, 1, 2],
+  );
+  const row0Sum =
+    jRows[0].items.reduce((acc, it) => acc + it.width, 0) +
+    gapPx * (jRows[0].items.length - 1);
+  assert.equal(row0Sum, containerWidth);
+
+  // Clamped aspect ratios maintain ordering wide > sq1 > tall
+  assert.ok(jRows[0].items[1].width > jRows[0].items[2].width);
+  assert.ok(jRows[0].items[2].width > jRows[0].items[0].width);
+
+  // Incomplete trailing row stays at targetRowHeight (not stretched full-width)
+  assert.equal(jRows[1].items.length, 1);
+  assert.equal(jRows[1].mediaHeight, targetRowHeight);
+  assert.equal(jRows[1].items[0].width, targetRowHeight);
+
+  const virtualRows = jRows.map((jr, idx) => ({
+    kind: "justifiedRow" as const,
+    key: `jr-${idx}`,
+    mediaHeight: jr.mediaHeight,
+    rowHeight: jr.rowHeight,
+    items: jr.items as never,
+  }));
+  assert.equal(findGridArrowTarget(virtualRows, "D:\\wide.jpg", "ArrowRight")?.path, "D:\\sq1.jpg");
+  assert.equal(findGridArrowTarget(virtualRows, "D:\\sq1.jpg", "ArrowLeft")?.path, "D:\\wide.jpg");
+  assert.equal(findGridArrowTarget(virtualRows, "D:\\sq1.jpg", "ArrowDown")?.path, "D:\\sq2.jpg");
+  assert.equal(findGridArrowTarget(virtualRows, "D:\\sq2.jpg", "ArrowUp")?.path, "D:\\tall.jpg");
 });

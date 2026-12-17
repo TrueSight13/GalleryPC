@@ -239,7 +239,7 @@ export function SettingsModal() {
                 {t.settings.appVersion}
               </span>
               <span className="font-mono text-neutral-800 dark:text-neutral-200">
-                {t.appName} v{appInfo?.appVersion ?? "1.1.0"}
+                {t.appName} v{appInfo?.appVersion ?? "—"}
               </span>
             </div>
             <div className="flex justify-between gap-4">

@@ -1,3 +1,17 @@
+export function getParentDir(rawPath: string): string | null {
+  const clean = rawPath.replace(/[\\/]+$/, "");
+  const sep = Math.max(clean.lastIndexOf("\\"), clean.lastIndexOf("/"));
+  if (sep <= 0) return null;
+  const parent = clean.slice(0, sep);
+  return /^[a-zA-Z]:$/.test(parent) ? `${parent}\\` : parent;
+}
+
+export function isSameDrive(srcPath: string, dstPath: string): boolean {
+  const m1 = /^([a-zA-Z]):/.exec(srcPath.trim());
+  const m2 = /^([a-zA-Z]):/.exec(dstPath.trim());
+  return !!m1 && !!m2 && m1[1].toLowerCase() === m2[1].toLowerCase();
+}
+
 /**
  * Rewrites `raw` when it equals `oldClean` or is a descendant path of `oldClean`
  * (case-insensitive, Windows/POSIX separator aware) without touching sibling

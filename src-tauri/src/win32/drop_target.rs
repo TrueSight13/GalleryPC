@@ -448,6 +448,14 @@ unsafe extern "system" fn enum_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
+pub fn clear_registered_drop_targets() {
+    if let Ok(mut guard) = REGISTERED_HWNDS.lock() {
+        if let Some(set) = guard.as_mut() {
+            set.clear();
+        }
+    }
+}
+
 /// Attaches the unified OLE `IDropTarget` to `main_hwnd` and its WebView2 child HWNDs.
 /// Must be called on the Windows UI (main) thread.
 pub fn install_unified_drop_target(app: AppHandle, main_hwnd_raw: isize) {

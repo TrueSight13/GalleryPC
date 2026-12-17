@@ -4,6 +4,23 @@ Mọi thay đổi đáng chú ý của **GalleryPC** được ghi nhận tại �
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-17
+
+### Added
+- **Chế độ xem hàng ngang giữ nguyên tỷ lệ (Justified Rows kiểu Google Photos) ở nấc ngay sau 4 cột cho `Contents`** ([justifiedLayout.ts](src/lib/justifiedLayout.ts), [buildVirtualRows.ts](src/features/gallery/buildVirtualRows.ts), [GalleryView.tsx](src/features/gallery/GalleryView.tsx), [ThumbImage.tsx](src/components/ThumbImage.tsx), [Toolbar.tsx](src/features/toolbar/Toolbar.tsx), [typeAhead.ts](src/lib/typeAhead.ts)):
+  - Lưới vuông chạy tối thiểu từ `12 → 4` cột; khi bấm nút `Justified (4)` hoặc giữ `Ctrl` + lăn chuột xuống qua nấc `4` (lăn lên tăng cột tới `12`, lăn xuống giảm cột về `4` rồi `Justified (4)`), phần `Contents` xếp thành hàng ngang bằng chiều cao (~`210–300px`) giữ nguyên tỷ lệ gốc không crop và đúng thứ tự trái → phải, `Zips` và `Subfolders` giữ nguyên thẻ vuông `4` cột, đồng thời tự nâng nét ảnh hiển thị lên độ phân giải gốc (`thumb://` → `asset://`).
+
+### Fixed
+- **Tổng kiểm tra & gia cố toàn diện độ an toàn dữ liệu, hiệu năng thư viện lớn và dọn code thừa** ([file_ops/mod.rs](src-tauri/src/file_ops/mod.rs), [scanner/mod.rs](src-tauri/src/scanner/mod.rs), [db/mod.rs](src-tauri/src/db/mod.rs), [win32/drop_target.rs](src-tauri/src/win32/drop_target.rs), [lib.rs](src-tauri/src/lib.rs), [LightboxModal.tsx](src/features/lightbox/LightboxModal.tsx), [ContextMenu.tsx](src/features/gallery/ContextMenu.tsx), [GalleryView.tsx](src/features/gallery/GalleryView.tsx), [ActionModals.tsx](src/features/dialogs/ActionModals.tsx), [galleryStore.ts](src/stores/galleryStore.ts), [App.tsx](src/App.tsx), [Toolbar.tsx](src/features/toolbar/Toolbar.tsx)):
+  - **An toàn dữ liệu:** Không xóa ngược bản copy ở thư mục đích nếu xóa thư mục nguồn khi Move khác ổ gặp lỗi giữa chừng; giữ nguyên chỉ mục SQLite nếu ổ rời hoặc `G:\My Drive` tạm offline khi quét; chế độ giải nén tại chỗ (*Extract here*) tự đổi tên khi trùng thay vì ghi đè âm thầm; bổ sung giới hạn `100 MB`, kiểm tra magic bytes media và chặn tên thiết bị cấm Windows (`CON`/`NUL`/`COM1`...) cho thả tệp từ trình duyệt (`save_bytes_to_folder`).
+  - **Hiệu năng & Hành vi UI:** Ảo hóa cửa sổ trượt ±40 ảnh cho dải Filmstrip (`F`) tránh treo WebView2 trên thư mục lớn; sửa kiểm tra Yêu thích menu chuột phải từ `O(N²)` sang `Set O(1)`; gom đo DOM chọn Marquee bằng `requestAnimationFrame`; sửa toast sai khi chọn thư mục dán/di chuyển bị dừng ở bước xử lý trùng tên; chặn nút Back/Forward chuột phía sau toàn bộ hộp thoại; dọn đăng ký `IDropTarget` khi đóng cửa sổ `main`, dọn `tabSelections` khi đóng Tab, rút gọn kiểm tra `has_children` bằng SQLite, đồng bộ nhãn tiếng Việt trên thanh chọn nhiều và xóa ~195 dòng code chết/trùng.
+- **Chế độ `Justified (4)` hoạt động đầy đủ trên Thư mục tạm (Temporary Folder) & `Flat recursive view`** ([ThumbImage.tsx](src/components/ThumbImage.tsx), [GalleryView.tsx](src/features/gallery/GalleryView.tsx)):
+  - Tự động đọc `naturalWidth` / `naturalHeight` trực tiếp khi `ThumbImage` nạp ảnh cho các mục chưa có kích thước trong SQLite (như thư mục tạm hoặc thư mục mới thêm chưa quét xong metadata), giúp hàng ảnh Justified tự chỉnh đúng tỷ lệ gốc thay vì giữ hình vuông `1:1`.
+- **Mở ảnh từ Explorer tạo cửa sổ xem ảnh mới thay vì ghi đè cửa sổ cũ** ([lib.rs](src-tauri/src/lib.rs), [commands/mod.rs](src-tauri/src/commands/mod.rs), [ViewerApp.tsx](src/features/viewer/ViewerApp.tsx), [default.json](src-tauri/capabilities/default.json)):
+  - Cấp mã cửa sổ động `"viewer-1"`, `"viewer-2"`, ... và quyền capability `"viewer*"` để mỗi lần mở ảnh mới từ Windows File Explorer đều mở cửa sổ riêng lệch vị trí `+32px` (có tên tệp trên thanh tiêu đề) và giữ nguyên cửa sổ đang xem; vẫn gộp chung 1 cửa sổ nếu chọn nhiều ảnh mở cùng lúc (`250ms`), và tự focus lại cửa sổ cũ nếu mở lại đúng ảnh đơn đang xem sẵn.
+- **Tự động cập nhật lưới ngay khi kéo tệp/thư mục ra ngoài để di chuyển (Cut / Move) sang Windows Explorer hoặc ứng dụng khác** ([win32/mod.rs](src-tauri/src/win32/mod.rs), [db/mod.rs](src-tauri/src/db/mod.rs), [commands/mod.rs](src-tauri/src/commands/mod.rs)):
+  - Đọc thêm `CFSTR_PERFORMEDDROPEFFECT` (`"Performed DropEffect"`) và `CFSTR_LOGICALPERFORMEDDROPEFFECT` từ `IDataObject` sau `DoDragDrop` để bắt đúng Optimized Move từ Explorer (khi `out_effect` trả `DROPEFFECT_NONE`), đồng thời kiểm tra bất đồng bộ các đường dẫn vừa kéo trong nền (lên đến 3s) để xóa ngay mục đã rời khỏi thư mục khỏi SQLite và phát `library-updated` (áp dụng cho cả thư mục thường, ổ ảo `G:\My Drive` và thư mục tạm).
+
 ## [1.7.2] - 2026-12-17
 
 ### Improved

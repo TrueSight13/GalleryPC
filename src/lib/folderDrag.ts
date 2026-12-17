@@ -104,24 +104,8 @@ export function startPendingFolderDrag(
     useGalleryStore.getState().setFolderDrag(null);
 
     if (!finalTarget) return;
-    if (finalTarget.kind === "thispc") {
-      void useGalleryStore
-        .getState()
-        .reorderThisPcFolders(
-          params.sourcePath,
-          finalTarget.path,
-          finalTarget.position,
-        );
-    } else if (finalTarget.kind === "pin-zone") {
+    if (finalTarget.kind === "pin-zone") {
       useAppStore.getState().pinFolder(params.sourcePath, params.sourceName);
-    } else if (finalTarget.kind === "pin-item") {
-      useAppStore
-        .getState()
-        .reorderPinnedFolders(
-          params.sourcePath,
-          finalTarget.path,
-          finalTarget.position,
-        );
     }
   };
 

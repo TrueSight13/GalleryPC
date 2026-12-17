@@ -56,6 +56,24 @@ const isViewerWindow =
   typeof window !== "undefined" &&
   new URLSearchParams(window.location.search).get("window") === "viewer";
 
+function isModalOrViewerOpen(): boolean {
+  const gState = useGalleryStore.getState();
+  const aState = useAppStore.getState();
+  return (
+    gState.lightboxIndex !== null ||
+    gState.quickLookIndex !== null ||
+    aState.settingsOpen ||
+    gState.addFolderModalOpen ||
+    gState.renameTarget !== null ||
+    gState.newFolderParent !== null ||
+    gState.confirmDelete !== null ||
+    gState.folderPicker !== null ||
+    gState.pendingFolderDrop !== null ||
+    gState.pendingConflict !== null ||
+    gState.pendingExtractPassword !== null
+  );
+}
+
 function MainApp() {
   const t = useT();
   const theme = useAppStore((s) => s.theme);
@@ -252,24 +270,7 @@ function MainApp() {
   // Global keyboard shortcuts (when Lightbox & modals are not active)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (lightboxIndex !== null) return;
-
-      const gState = useGalleryStore.getState();
-      if (
-        useAppStore.getState().settingsOpen ||
-        gState.addFolderModalOpen ||
-        gState.renameTarget !== null ||
-        gState.newFolderParent !== null ||
-        gState.confirmDelete !== null ||
-        gState.folderPicker !== null ||
-        gState.pendingFolderDrop !== null ||
-        gState.pendingConflict !== null ||
-        gState.pendingExtractPassword !== null
-      ) {
-        return;
-      }
-
-      if (quickLookIndex !== null) {
+      if (isModalOrViewerOpen()) {
         return;
       }
 
@@ -489,7 +490,7 @@ function MainApp() {
     };
 
     const onMouseUp = (e: MouseEvent) => {
-      if (lightboxIndex !== null || quickLookIndex !== null) return;
+      if (isModalOrViewerOpen()) return;
       if (e.button === 3) {
         e.preventDefault();
         goBack();
@@ -607,20 +608,7 @@ export function App() {
 
       if (!isCtrlBlocked && !isF3 && !isF5) return;
 
-      const gState = useGalleryStore.getState();
-      const aState = useAppStore.getState();
-      const modalOrViewerOpen =
-        gState.lightboxIndex !== null ||
-        gState.quickLookIndex !== null ||
-        aState.settingsOpen ||
-        gState.addFolderModalOpen ||
-        gState.renameTarget !== null ||
-        gState.newFolderParent !== null ||
-        gState.confirmDelete !== null ||
-        gState.folderPicker !== null ||
-        gState.pendingFolderDrop !== null ||
-        gState.pendingConflict !== null ||
-        gState.pendingExtractPassword !== null;
+      const modalOrViewerOpen = isModalOrViewerOpen();
 
       e.preventDefault();
       if (!isF5 || isViewerWindow || modalOrViewerOpen) {

@@ -167,20 +167,9 @@ pub fn detect_conflicts(
     conflicts
 }
 
-fn validate_single_name(name: &str) -> Result<String, String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Err("Name cannot be empty".to_string());
-    }
-    if trimmed == "." || trimmed == ".." || trimmed.ends_with('.') {
-        return Err("Invalid filename or trailing dot".to_string());
-    }
-    let invalid = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
-    if trimmed.chars().any(|c| invalid.contains(&c) || c.is_control()) {
-        return Err("Name contains invalid Windows filename characters".to_string());
-    }
-    let base_stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
-    if matches!(
+fn is_reserved_windows_name(name: &str) -> bool {
+    let base_stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    matches!(
         base_stem.as_str(),
         "CON"
             | "PRN"
@@ -204,7 +193,22 @@ fn validate_single_name(name: &str) -> Result<String, String> {
             | "LPT7"
             | "LPT8"
             | "LPT9"
-    ) {
+    )
+}
+
+fn validate_single_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Name cannot be empty".to_string());
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.ends_with('.') {
+        return Err("Invalid filename or trailing dot".to_string());
+    }
+    let invalid = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+    if trimmed.chars().any(|c| invalid.contains(&c) || c.is_control()) {
+        return Err("Name contains invalid Windows filename characters".to_string());
+    }
+    if is_reserved_windows_name(trimmed) {
         return Err("Name uses a reserved Windows device name".to_string());
     }
     Ok(trimmed.to_string())
@@ -328,6 +332,79 @@ pub fn copy_or_move_items_with_resolutions(
         .map(|pairs| pairs.into_iter().map(|(_, dst)| dst).collect())
 }
 
+fn transfer_single_item_inner<F>(
+    src: &Path,
+    dest: &Path,
+    is_move: bool,
+    replace_backup: Option<(PathBuf, PathBuf)>,
+    allow_rename: bool,
+    cleanup_src: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    let mut needs_cleanup = false;
+    let stage_a: Result<(), String> = (|| {
+        if is_move {
+            if !allow_rename || fs::rename(src, dest).is_err() {
+                if src.is_dir() {
+                    copy_dir_recursive(src, dest)?;
+                } else {
+                    fs::copy(src, dest)
+                        .map_err(|e| format!("Cross-drive copy failed: {e}"))?;
+                }
+                needs_cleanup = true;
+            }
+        } else if src.is_dir() {
+            copy_dir_recursive(src, dest)?;
+        } else {
+            fs::copy(src, dest).map_err(|e| format!("Copy failed: {e}"))?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = stage_a {
+        if dest.exists() {
+            let _ = if dest.is_dir() {
+                fs::remove_dir_all(dest)
+            } else {
+                fs::remove_file(dest)
+            };
+        }
+        if let Some((orig_dest, bak)) = replace_backup {
+            let _ = fs::rename(&bak, &orig_dest);
+        }
+        return Err(err);
+    }
+
+    if let Some((_, bak)) = replace_backup {
+        let _ = if bak.is_dir() {
+            fs::remove_dir_all(&bak)
+        } else {
+            fs::remove_file(&bak)
+        };
+    }
+
+    // Never roll back the completed copy at `dest` if removing `src` fails partway
+    if needs_cleanup {
+        cleanup_src(src)?;
+    }
+    Ok(())
+}
+
+fn transfer_single_item<F>(
+    src: &Path,
+    dest: &Path,
+    is_move: bool,
+    replace_backup: Option<(PathBuf, PathBuf)>,
+    cleanup_src: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    transfer_single_item_inner(src, dest, is_move, replace_backup, true, cleanup_src)
+}
+
 pub fn copy_or_move_items_with_pairs(
     source_paths: &[String],
     target_dir: &Path,
@@ -407,48 +484,13 @@ pub fn copy_or_move_items_with_pairs(
             unique_dest_path(target_dir, &file_name)
         };
 
-        let transfer_res: Result<(), String> = (|| {
-            if is_move {
-                if fs::rename(src, &dest).is_err() {
-                    if src.is_dir() {
-                        copy_dir_recursive(src, &dest)?;
-                        fs::remove_dir_all(src).map_err(|e| format!("Cleanup failed: {e}"))?;
-                    } else {
-                        fs::copy(src, &dest)
-                            .map_err(|e| format!("Cross-drive copy failed: {e}"))?;
-                        fs::remove_file(src)
-                            .map_err(|e| format!("Source cleanup failed: {e}"))?;
-                    }
-                }
-            } else if src.is_dir() {
-                copy_dir_recursive(src, &dest)?;
+        transfer_single_item(src, &dest, is_move, replace_backup, |p| {
+            if p.is_dir() {
+                fs::remove_dir_all(p).map_err(|e| format!("Cleanup failed: {e}"))
             } else {
-                fs::copy(src, &dest).map_err(|e| format!("Copy failed: {e}"))?;
+                fs::remove_file(p).map_err(|e| format!("Source cleanup failed: {e}"))
             }
-            Ok(())
-        })();
-
-        if let Err(err) = transfer_res {
-            if dest.exists() {
-                let _ = if dest.is_dir() {
-                    fs::remove_dir_all(&dest)
-                } else {
-                    fs::remove_file(&dest)
-                };
-            }
-            if let Some((orig_dest, bak)) = replace_backup {
-                let _ = fs::rename(&bak, &orig_dest);
-            }
-            return Err(err);
-        }
-
-        if let Some((_, bak)) = replace_backup {
-            let _ = if bak.is_dir() {
-                fs::remove_dir_all(&bak)
-            } else {
-                fs::remove_file(&bak)
-            };
-        }
+        })?;
         results.push((raw.clone(), dest.to_string_lossy().into_owned()));
     }
     Ok(results)
@@ -615,6 +657,17 @@ pub fn extract_archives_with_password(
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
         let tool = pick_archive_tool(&ext_lower);
+        let tar_stage_dir = if matches!(tool, ArchiveTool::Tar) && !into_subfolder {
+            let stage = parent.join(format!(
+                ".__gallerypc_extract_{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            fs::create_dir_all(&stage)
+                .map_err(|e| format!("Failed to create extract staging folder: {e}"))?;
+            Some(stage)
+        } else {
+            None
+        };
 
         let mut cmd = match &tool {
             ArchiveTool::UnRar(exe) => {
@@ -627,7 +680,8 @@ pub fn extract_archives_with_password(
                 if !dst.ends_with(['\\', '/']) {
                     dst.push(std::path::MAIN_SEPARATOR);
                 }
-                c.args(["x", "-y", "-o+", "-idq"])
+                let overwrite_flag = if into_subfolder { "-o+" } else { "-or" };
+                c.args(["x", "-y", overwrite_flag, "-idq"])
                     .arg(pw_arg)
                     .arg("--")
                     .arg(src)
@@ -644,7 +698,8 @@ pub fn extract_archives_with_password(
                 if !dst.ends_with(['\\', '/']) {
                     dst.push(std::path::MAIN_SEPARATOR);
                 }
-                c.args(["x", "-ibck", "-inul", "-y", "-o+"])
+                let overwrite_flag = if into_subfolder { "-o+" } else { "-or" };
+                c.args(["x", "-ibck", "-inul", "-y", overwrite_flag])
                     .arg(pw_arg)
                     .arg("--")
                     .arg(src)
@@ -657,7 +712,11 @@ pub fn extract_archives_with_password(
                     Some(pw) => format!("-p{pw}"),
                     None => "-p".to_string(),
                 };
-                c.args(["x", "-y", "-bd", "-bb0"])
+                let mut args = vec!["x", "-y", "-bd", "-bb0"];
+                if !into_subfolder {
+                    args.push("-aou");
+                }
+                c.args(args)
                     .arg(pw_arg)
                     .arg(format!("-o{}", dest_dir.display()))
                     .arg("--")
@@ -672,12 +731,16 @@ pub fn extract_archives_with_password(
                         if created_target_dir {
                             let _ = fs::remove_dir_all(&dest_dir);
                         }
+                        if let Some(ref stage) = tar_stage_dir {
+                            let _ = fs::remove_dir_all(stage);
+                        }
                         return Err(format!("Failed to open {}: {e}", src.display()));
                     }
                 };
+                let tar_dir = tar_stage_dir.as_deref().unwrap_or(&dest_dir);
                 let mut c = std::process::Command::new("tar.exe");
                 c.args(["-xf", "-"])
-                    .current_dir(&dest_dir)
+                    .current_dir(tar_dir)
                     .stdin(std::process::Stdio::from(file));
                 c
             }
@@ -695,12 +758,18 @@ pub fn extract_archives_with_password(
                 if created_target_dir {
                     let _ = fs::remove_dir_all(&dest_dir);
                 }
+                if let Some(ref stage) = tar_stage_dir {
+                    let _ = fs::remove_dir_all(stage);
+                }
                 return Err(format!("Failed to run archive extractor: {e}"));
             }
         };
         if !output.status.success() {
             if created_target_dir {
                 let _ = fs::remove_dir_all(&dest_dir);
+            }
+            if let Some(ref stage) = tar_stage_dir {
+                let _ = fs::remove_dir_all(stage);
             }
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -720,6 +789,20 @@ pub fn extract_archives_with_password(
             } else {
                 combined
             });
+        }
+        if let Some(ref stage) = tar_stage_dir {
+            let staged_entries: Vec<String> = fs::read_dir(stage)
+                .map_err(|e| format!("Failed to read extract staging folder: {e}"))?
+                .flatten()
+                .map(|entry| entry.path().to_string_lossy().into_owned())
+                .collect();
+            let move_res = if staged_entries.is_empty() {
+                Ok(Vec::new())
+            } else {
+                copy_or_move_items_with_pairs(&staged_entries, parent, true, None)
+            };
+            let _ = fs::remove_dir_all(stage);
+            move_res?;
         }
         destinations.push(dest_dir.to_string_lossy().into_owned());
     }
@@ -742,6 +825,8 @@ fn sanitize_filename(raw: &str, fallback: &str) -> String {
     let trimmed = cleaned.trim_matches('.').trim();
     if trimmed.is_empty() {
         fallback.to_string()
+    } else if is_reserved_windows_name(trimmed) {
+        format!("_{}", trimmed.chars().take(119).collect::<String>())
     } else {
         trimmed.chars().take(120).collect()
     }
@@ -819,11 +904,12 @@ pub fn save_bytes_to_folder(
     if bytes.is_empty() {
         return Err("Dropped file is empty".to_string());
     }
-    let mut name = sanitize_filename(suggested_name, "image.png");
-    if Path::new(&name).extension().is_none() {
-        let ext = guess_ext_from_magic(bytes).unwrap_or("png");
-        name = format!("{name}.{ext}");
+    if bytes.len() as u64 > MAX_URL_DOWNLOAD_BYTES {
+        return Err("Dropped file exceeds 100 MB limit".to_string());
     }
+    let base_name = sanitize_filename(suggested_name, "web_image");
+    let magic_len = bytes.len().min(16);
+    let name = resolve_downloaded_media_filename(&base_name, &bytes[..magic_len])?;
     let dest = target_dir.join(&name);
     if !dest.exists() {
         fs::write(&dest, bytes).map_err(|e| format!("Failed to save file: {e}"))?;
@@ -1266,6 +1352,48 @@ mod tests {
         let dests = extract_archives(&[zip_path.to_string_lossy().into_owned()], true).unwrap();
         assert_eq!(dests.len(), 1);
         assert_eq!(fs::read(Path::new(&dests[0]).join("ok.txt")).unwrap(), b"hi");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_cross_drive_move_cleanup_failure_preserves_destination() {
+        let root = make_temp_dir("move_cleanup_safe");
+        let src_dir = root.join("src_album");
+        let dst_dir = root.join("dst_album");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("1.jpg"), b"one").unwrap();
+        fs::write(src_dir.join("2.jpg"), b"two").unwrap();
+
+        let err = transfer_single_item_inner(&src_dir, &dst_dir, true, None, false, |s| {
+            // Simulate partial deletion on source before hitting a locked file
+            let _ = fs::remove_file(s.join("1.jpg"));
+            Err("Simulated lock on 2.jpg".to_string())
+        })
+        .unwrap_err();
+        assert!(err.contains("Simulated lock"));
+        assert!(dst_dir.join("1.jpg").is_file());
+        assert!(dst_dir.join("2.jpg").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_save_bytes_rejects_non_media_and_reserved_names() {
+        let root = make_temp_dir("web_validate");
+        let png_bytes = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+
+        assert!(save_bytes_to_folder(&root, "index.html", b"<html>nope</html>").is_err());
+        assert!(save_bytes_to_folder(&root, "photo.jpg", b"{}").is_err());
+
+        let res = save_bytes_to_folder(&root, "CON.png", &png_bytes).unwrap();
+        match res {
+            WebSaveResult::Saved { path } => {
+                assert_eq!(Path::new(&path).file_name().unwrap(), "_CON.png");
+                assert!(Path::new(&path).is_file());
+            }
+            WebSaveResult::Conflict { .. } => panic!("Expected Saved for _CON.png"),
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

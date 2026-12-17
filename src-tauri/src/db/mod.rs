@@ -399,7 +399,12 @@ pub fn list_watched_folders(conn: &Connection) -> Result<Vec<WatchedFolder>, DbE
             wf.name,
             wf.added_at,
             wf.last_scanned_at,
-            COUNT(mi.id) AS item_count
+            COUNT(mi.id) AS item_count,
+            EXISTS (
+                SELECT 1 FROM media_items mi2
+                WHERE mi2.root_folder_id = wf.id
+                  AND mi2.parent_dir_key != LOWER(wf.path)
+            ) AS has_nested_media
         FROM watched_folders wf
         LEFT JOIN media_items mi ON mi.root_folder_id = wf.id
         GROUP BY wf.id
@@ -409,7 +414,8 @@ pub fn list_watched_folders(conn: &Connection) -> Result<Vec<WatchedFolder>, DbE
 
     let rows = stmt.query_map([], |row| {
         let path: String = row.get(1)?;
-        let has_children = folder_has_subdirectories(Path::new(&path));
+        let has_nested_media = row.get::<_, i64>(6)? != 0;
+        let has_children = has_nested_media || folder_has_subdirectories(Path::new(&path));
         Ok(WatchedFolder {
             id: row.get(0)?,
             path,
@@ -1840,6 +1846,36 @@ pub fn update_path_after_rename(
     Ok(())
 }
 
+/// Immediately removes moved or deleted file/subfolder paths from `media_items`
+/// while preserving `favorites` rows.
+pub fn remove_paths_from_index(conn: &mut Connection, paths: &[String]) -> Result<usize, DbError> {
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.transaction()?;
+    let mut removed = 0usize;
+    {
+        let mut del_exact = tx.prepare("DELETE FROM media_items WHERE path = ?1")?;
+        let mut del_lower = tx.prepare("DELETE FROM media_items WHERE LOWER(path) = ?1")?;
+        let mut del_subtree = tx.prepare(
+            "DELETE FROM media_items WHERE parent_dir_key = ?1 OR (parent_dir_key >= ?2 AND parent_dir_key < ?3)",
+        )?;
+        for raw in paths {
+            let norm = normalize_path(Path::new(raw));
+            let key = normalize_path_key(&norm);
+            let exact_deleted = del_exact.execute(params![norm])?;
+            removed += exact_deleted;
+            if exact_deleted == 0 {
+                removed += del_lower.execute(params![key])?;
+            }
+            let (sub_start, sub_end) = prefix_range_bounds(&key);
+            removed += del_subtree.execute(params![key, sub_start, sub_end])?;
+        }
+    }
+    tx.commit()?;
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2678,6 +2714,66 @@ mod tests {
             .unwrap();
         assert_eq!(updated_b_path, "D:\\Photos\\Japan\\Day1\\b.mp4");
         assert_eq!(updated_b_parent, "D:\\Photos\\Japan\\Day1");
+
+        drop(conn);
+        cleanup_db(&db_path);
+    }
+
+    #[test]
+    fn test_remove_paths_from_index_files_and_subfolders() {
+        let db_path = temp_db_path("remove_paths_idx");
+        init_db(&db_path).unwrap();
+        let mut conn = open_connection(&db_path).unwrap();
+
+        conn.execute(
+            "INSERT INTO watched_folders (id, path, name, added_at) VALUES ('f1', 'D:\\Photos', 'Photos', 1000)",
+            [],
+        )
+        .unwrap();
+
+        let rows = [
+            ("1", "D:\\Photos\\CutMe.jpg", "D:\\Photos", "d:\\photos", "CutMe.jpg", "jpg", "image"),
+            ("2", "D:\\Photos\\Keep.jpg", "D:\\Photos", "d:\\photos", "Keep.jpg", "jpg", "image"),
+            ("3", "D:\\Photos\\Album\\InSub.png", "D:\\Photos\\Album", "d:\\photos\\album", "InSub.png", "png", "image"),
+            ("4", "D:\\Photos\\Album\\Deep\\More.mp4", "D:\\Photos\\Album\\Deep", "d:\\photos\\album\\deep", "More.mp4", "mp4", "video"),
+            ("5", "D:\\Photos\\Album2\\Sibling.jpg", "D:\\Photos\\Album2", "d:\\photos\\album2", "Sibling.jpg", "jpg", "image"),
+        ];
+        for (id, path, pdir, pkey, name, ext, mt) in rows {
+            conn.execute(
+                "INSERT INTO media_items (id, root_folder_id, path, parent_dir, parent_dir_key, name, ext, media_type, size, created_at, modified_at, metadata_scanned)
+                 VALUES (?1, 'f1', ?2, ?3, ?4, ?5, ?6, ?7, 100, 1000, 1000, 1)",
+                params![id, path, pdir, pkey, name, ext, mt],
+            )
+            .unwrap();
+        }
+        set_favorites(&mut conn, &["D:\\Photos\\CutMe.jpg".into()], true).unwrap();
+
+        let removed = remove_paths_from_index(
+            &mut conn,
+            &[
+                "d:\\photos\\cutme.jpg".into(),
+                "D:\\Photos\\Album".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(removed, 3);
+
+        let mut remaining_ids = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT id FROM media_items ORDER BY id ASC")
+                .unwrap();
+            let iter = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            for id in iter {
+                remaining_ids.push(id.unwrap());
+            }
+        }
+        assert_eq!(remaining_ids, vec!["2".to_string(), "5".to_string()]);
+
+        let fav_kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM favorites", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fav_kept, 1);
 
         drop(conn);
         cleanup_db(&db_path);
