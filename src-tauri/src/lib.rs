@@ -42,6 +42,7 @@ pub struct AppState {
     pub watcher: FolderWatcher,
     pub launch_target: Mutex<Option<LaunchTarget>>,
     pub viewer_batch: Mutex<ViewerBatchState>,
+    pub undo_manager: Mutex<file_ops::undo::UndoManager>,
     pub bg_scan_started: AtomicBool,
 }
 
@@ -558,6 +559,7 @@ pub fn run() {
                 watcher,
                 launch_target: Mutex::new(launch_target),
                 viewer_batch: Mutex::new(ViewerBatchState::default()),
+                undo_manager: Mutex::new(file_ops::undo::UndoManager::new()),
                 bg_scan_started: AtomicBool::new(false),
             });
 
@@ -607,7 +609,11 @@ pub fn run() {
             commands::clipboard_paste,
             commands::file_create_folder,
             commands::file_rename,
+            commands::file_rename_batch,
             commands::file_delete,
+            commands::get_undo_state,
+            commands::undo_last_action,
+            commands::redo_last_action,
             commands::file_check_conflicts,
             commands::file_move_or_copy,
             commands::win_reveal_in_explorer,
@@ -628,6 +634,7 @@ pub fn run() {
             commands::file_download_url_to_folder,
             commands::file_cleanup_staged,
             commands::file_extract_archives,
+            commands::file_commit_extract_stage,
             commands::video_trim,
         ])
         .run(tauri::generate_context!())

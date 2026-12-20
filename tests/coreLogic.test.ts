@@ -14,6 +14,10 @@ import {
   buildJustifiedRows,
   computeJustifiedTargetHeight,
 } from "../src/lib/justifiedLayout.ts";
+import {
+  computeRowTopOffset,
+  findSurvivingAnchorPath,
+} from "../src/lib/viewportAnchor.ts";
 
 function makeCandidates(names: string[]): TypeAheadCandidate[] {
   return names.map((name, i) => ({
@@ -183,4 +187,26 @@ test("buildJustifiedRows aligns rows left-to-right, preserves trailing row heigh
   assert.equal(findGridArrowTarget(virtualRows, "D:\\sq1.jpg", "ArrowLeft")?.path, "D:\\wide.jpg");
   assert.equal(findGridArrowTarget(virtualRows, "D:\\sq1.jpg", "ArrowDown")?.path, "D:\\sq2.jpg");
   assert.equal(findGridArrowTarget(virtualRows, "D:\\sq2.jpg", "ArrowUp")?.path, "D:\\tall.jpg");
+});
+
+test("findSurvivingAnchorPath picks next surviving item or falls back upward", () => {
+  const prevOrder = ["a", "b", "c", "d", "e"];
+  // Anchor on "b" and delete "b","c" -> picks next surviving "d"
+  assert.equal(findSurvivingAnchorPath(prevOrder, 1, new Set(["a", "d", "e"])), "d");
+  // Delete "a","b" above viewport -> anchor "c" still survives
+  assert.equal(findSurvivingAnchorPath(prevOrder, 2, new Set(["c", "d", "e"])), "c");
+  // Delete anchor and entire tail -> falls back to nearest surviving item above ("b")
+  assert.equal(findSurvivingAnchorPath(prevOrder, 2, new Set(["a", "b"])), "b");
+  // Empty result
+  assert.equal(findSurvivingAnchorPath(prevOrder, 1, new Set()), null);
+  assert.equal(findSurvivingAnchorPath([], 0, new Set(["a"])), null);
+});
+
+test("computeRowTopOffset accumulates exact row heights and clamps bounds", () => {
+  const heights = [34, 180, 200, 120];
+  const getH = (h: number) => h;
+  assert.equal(computeRowTopOffset(heights, 0, getH), 0);
+  assert.equal(computeRowTopOffset(heights, 2, getH), 214);
+  assert.equal(computeRowTopOffset(heights, 99, getH), 534);
+  assert.equal(computeRowTopOffset(heights, -3, getH), 0);
 });

@@ -71,6 +71,8 @@ export function LightboxModal() {
   const toggleFavoritePaths = useGalleryStore((s) => s.toggleFavoritePaths);
   const copyPaths = useGalleryStore((s) => s.copyPaths);
   const cutSelectedPaths = useGalleryStore((s) => s.cutSelectedPaths);
+  const undoAction = useGalleryStore((s) => s.undoAction);
+  const redoAction = useGalleryStore((s) => s.redoAction);
   const setConfirmDelete = useGalleryStore((s) => s.setConfirmDelete);
   const confirmDelete = useGalleryStore((s) => s.confirmDelete);
   const renameTarget = useGalleryStore((s) => s.renameTarget);
@@ -464,6 +466,40 @@ export function LightboxModal() {
         void cutSelectedPaths([item.path]).then(() =>
           showToast(t.toasts.cut.replace("{count}", "1")),
         );
+      } else if (
+        e.ctrlKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "z"
+      ) {
+        e.preventDefault();
+        void undoAction()
+          .then((outcome) => {
+            if (!outcome) return;
+            const actionLabel = t.actions.undoKinds[outcome.actionKind];
+            showToast(
+              t.toasts.undone
+                .replace("{action}", actionLabel)
+                .replace("{count}", String(outcome.count)),
+            );
+          })
+          .catch((err) => showToast(String(err), "error"));
+      } else if (
+        (e.ctrlKey && !e.altKey && e.key.toLowerCase() === "y") ||
+        (e.ctrlKey && e.shiftKey && !e.altKey && e.key.toLowerCase() === "z")
+      ) {
+        e.preventDefault();
+        void redoAction()
+          .then((outcome) => {
+            if (!outcome) return;
+            const actionLabel = t.actions.undoKinds[outcome.actionKind];
+            showToast(
+              t.toasts.redone
+                .replace("{action}", actionLabel)
+                .replace("{count}", String(outcome.count)),
+            );
+          })
+          .catch((err) => showToast(String(err), "error"));
       } else if (e.key === "F2") {
         e.preventDefault();
         setRenameTarget({ path: item.path, currentName: item.name });
@@ -545,6 +581,8 @@ export function LightboxModal() {
     setLightboxIndex,
     copyPaths,
     cutSelectedPaths,
+    undoAction,
+    redoAction,
     setConfirmDelete,
     setRenameTarget,
     showToast,

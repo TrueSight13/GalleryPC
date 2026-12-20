@@ -8,7 +8,7 @@
   <Identity
     Name="TrueSight13.GalleryPC"
     Publisher="CN=803287FD-8344-4736-9594-C90F6E1221AD"
-    Version="1.8.0.0"
+    Version="1.9.0.0"
     ProcessorArchitecture="x64" />
 
   <Properties>

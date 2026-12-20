@@ -4,6 +4,22 @@ Mọi thay đổi đáng chú ý của **GalleryPC** được ghi nhận tại �
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-20
+
+### Added
+- **Hoàn tác / Làm lại (`Ctrl+Z` / `Ctrl+Y`) chuẩn Windows File Explorer** ([undo.rs](src-tauri/src/file_ops/undo.rs), [file_ops/mod.rs](src-tauri/src/file_ops/mod.rs), [commands/mod.rs](src-tauri/src/commands/mod.rs), [lib.rs](src-tauri/src/lib.rs), [galleryStore.ts](src/stores/galleryStore.ts), [App.tsx](src/App.tsx), [LightboxModal.tsx](src/features/lightbox/LightboxModal.tsx), [ContextMenu.tsx](src/features/gallery/ContextMenu.tsx)):
+  - Hỗ trợ `Ctrl+Z` (Hoàn tác) và `Ctrl+Y` / `Ctrl+Shift+Z` (Làm lại) tối đa `30` bước trong phiên chạy cho *Xóa vào Thùng rác*, *Đổi tên (đơn & hàng loạt)*, *Di chuyển (Cut/Paste, Move to, kéo thả)*, *Sao chép (đưa bản sao vào Thùng rác an toàn)* và *Tạo thư mục mới*. Hoạt động cả ngoài lưới lẫn trong Lightbox, kèm mục Hoàn tác/Làm lại trên menu chuột phải vùng trống và bảo vệ tuyệt đối không ghi đè đích trùng tên.
+- **Đổi tên hàng loạt (Batch Rename) chuẩn Windows File Explorer** ([file_ops/mod.rs](src-tauri/src/file_ops/mod.rs), [ActionModals.tsx](src/features/dialogs/ActionModals.tsx), [pathSelection.ts](src/lib/pathSelection.ts)):
+  - Chọn `≥ 2` mục (Ảnh/Video/Zip/Thư mục con) rồi bấm `F2` hoặc chuột phải → *Đổi tên (F2)* để nhập tên gốc chung; tự giữ đuôi gốc, đánh số `Tên (1).ext, Tên (2).ext...` (bỏ qua số trùng ngoài lô), đổi tên 2 pha an toàn khi trùng vòng nhau, xem trước trực tiếp trong hộp thoại và hoàn tác cả lô chỉ bằng 1 lần `Ctrl+Z`.
+
+### Fixed & Improved
+- **Giữ nguyên vị trí đang xem & hết giật khung hình khi xóa nhiều ảnh** ([viewportAnchor.ts](src/lib/viewportAnchor.ts), [GalleryView.tsx](src/features/gallery/GalleryView.tsx), [galleryStore.ts](src/stores/galleryStore.ts), [App.tsx](src/App.tsx)):
+  - Loại ngay các mục đã xóa bằng 1 lượt cập nhật lạc quan (optimistic prune) + làm mới nền im lặng (`silent: true`) không chớp `loading`, đồng thời neo vị trí cuộn đồng bộ trước khi paint vào ảnh kế tiếp còn lại tại mép trên khung hình giống Windows File Explorer.
+- **Hỏi xử lý ảnh/tệp trùng tên khi *Giải nén tại đây*** ([file_ops/mod.rs](src-tauri/src/file_ops/mod.rs), [commands/mod.rs](src-tauri/src/commands/mod.rs), [lib.rs](src-tauri/src/lib.rs), [tauri.ts](src/lib/tauri.ts), [galleryStore.ts](src/stores/galleryStore.ts), [FileConflictModal.tsx](src/features/dialogs/FileConflictModal.tsx)):
+  - Mọi công cụ giải nén (`UnRAR`/`WinRAR`/`7z`/`tar.exe`) khi chạy *Giải nén tại đây* đều tách qua thư mục staging tạm cùng ổ `.__gallerypc_extract_*`, tự gộp thư mục con trùng tên và mở hộp thoại so sánh 2 bên `FileConflictModal` (*Replace / Skip / Keep both* + *Apply to all*) cho từng tệp bị trùng (hiển thị cả ảnh & video); tự dọn sạch staging khi hủy/`Esc`. Chế độ *Giải nén vào thư mục con* giữ nguyên tạo tên mới (`Tên (2)`).
+- **Khóa cứng thanh chọn nhiều 1 dòng cố định chiều cao & thu nhỏ 4 nút mật độ cột** ([Toolbar.tsx](src/features/toolbar/Toolbar.tsx), [index.css](src/index.css)):
+  - Cố định dòng 2 (`h-10`) không nhảy dòng hay đẩy lưới khi chọn nhiều ảnh, giữ nguyên chữ đầy đủ cả 5 nút thao tác với font/padding gọn hơn (tự cuộn ngang ẩn scrollbar khi cửa sổ siêu hẹp) và thu nhỏ cụm 4 nút cột bên phải (`h-7 w-7`, icon `15px`).
+
 ## [1.8.0] - 2026-12-17
 
 ### Added

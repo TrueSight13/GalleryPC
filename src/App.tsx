@@ -17,6 +17,7 @@ import { Toolbar } from "@/features/toolbar/Toolbar";
 import { ViewerApp } from "@/features/viewer/ViewerApp";
 import { useExternalDragDrop } from "@/hooks/useExternalDragDrop";
 import { useT } from "@/i18n";
+import { orderSelectedEntries } from "@/lib/pathSelection";
 import {
   isTauriEnv,
   type ScanProgress,
@@ -106,6 +107,9 @@ function MainApp() {
   const copyPaths = useGalleryStore((s) => s.copyPaths);
   const cutSelectedPaths = useGalleryStore((s) => s.cutSelectedPaths);
   const pasteInto = useGalleryStore((s) => s.pasteInto);
+  const syncUndoState = useGalleryStore((s) => s.syncUndoState);
+  const undoAction = useGalleryStore((s) => s.undoAction);
+  const redoAction = useGalleryStore((s) => s.redoAction);
   const setRenameTarget = useGalleryStore((s) => s.setRenameTarget);
   const setNewFolderParent = useGalleryStore((s) => s.setNewFolderParent);
   const setConfirmDelete = useGalleryStore((s) => s.setConfirmDelete);
@@ -166,6 +170,7 @@ function MainApp() {
   useEffect(() => {
     void (async () => {
       void loadAppVersion();
+      void syncUndoState();
       const target = await takeLaunchTarget();
       if (target?.kind === "file") {
         await openLooseFile(target.path);
@@ -196,7 +201,7 @@ function MainApp() {
         }
         inFlightRefreshRef.current = true;
         void refreshFolders()
-          .then(() => refreshQuery())
+          .then(() => refreshQuery({ silent: true }))
           .finally(() => {
             inFlightRefreshRef.current = false;
             if (pendingRefreshRef.current) {
@@ -234,6 +239,7 @@ function MainApp() {
     };
   }, [
     loadAppVersion,
+    syncUndoState,
     openLooseFile,
     openTempFolder,
     openTempFolderInNewTab,
@@ -418,6 +424,40 @@ function MainApp() {
         void pasteInto().catch((err) => showToast(String(err), "error"));
       } else if (
         e.ctrlKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "z"
+      ) {
+        e.preventDefault();
+        void undoAction()
+          .then((outcome) => {
+            if (!outcome) return;
+            const actionLabel = t.actions.undoKinds[outcome.actionKind];
+            showToast(
+              t.toasts.undone
+                .replace("{action}", actionLabel)
+                .replace("{count}", String(outcome.count)),
+            );
+          })
+          .catch((err) => showToast(String(err), "error"));
+      } else if (
+        (e.ctrlKey && !e.altKey && e.key.toLowerCase() === "y") ||
+        (e.ctrlKey && e.shiftKey && !e.altKey && e.key.toLowerCase() === "z")
+      ) {
+        e.preventDefault();
+        void redoAction()
+          .then((outcome) => {
+            if (!outcome) return;
+            const actionLabel = t.actions.undoKinds[outcome.actionKind];
+            showToast(
+              t.toasts.redone
+                .replace("{action}", actionLabel)
+                .replace("{count}", String(outcome.count)),
+            );
+          })
+          .catch((err) => showToast(String(err), "error"));
+      } else if (
+        e.ctrlKey &&
         e.shiftKey &&
         e.key.toLowerCase() === "n" &&
         activeNav === "folder" &&
@@ -425,15 +465,24 @@ function MainApp() {
       ) {
         e.preventDefault();
         setNewFolderParent(activeFolderPath);
-      } else if (e.key === "F2" && selectedArr.length === 1) {
+      } else if (e.key === "F2" && selectedArr.length >= 1) {
         e.preventDefault();
-        const found =
-          items.find((i) => i.path === selectedArr[0]) ??
-          archives.find((a) => a.path === selectedArr[0]) ??
-          (activeNav !== "this_pc"
-            ? subfolders.find((s) => s.path === selectedArr[0])
-            : undefined);
-        if (found) setRenameTarget({ path: found.path, currentName: found.name });
+        const ordered = orderSelectedEntries(
+          selectedPaths,
+          archives,
+          subfolders,
+          items,
+          activeNav !== "this_pc",
+        );
+        if (ordered.length === 1) {
+          setRenameTarget({ path: ordered[0].path, currentName: ordered[0].name });
+        } else if (ordered.length > 1 && activeNav !== "this_pc") {
+          setRenameTarget({
+            path: ordered[0].path,
+            currentName: ordered[0].name,
+            paths: ordered.map((x) => x.path),
+          });
+        }
       } else if (e.key === "F5") {
         e.preventDefault();
         void rescanAll().then(() => showToast(t.toasts.refreshed));
@@ -522,6 +571,8 @@ function MainApp() {
     copyPaths,
     cutSelectedPaths,
     pasteInto,
+    undoAction,
+    redoAction,
     setRenameTarget,
     setNewFolderParent,
     setConfirmDelete,

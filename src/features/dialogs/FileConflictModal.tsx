@@ -7,6 +7,26 @@ import type { ConflictResolutionChoice } from "@/lib/tauri";
 import { useAppStore } from "@/stores/appStore";
 import { useGalleryStore } from "@/stores/galleryStore";
 
+const VIDEO_EXT_SET = new Set([
+  "mp4",
+  "mkv",
+  "mov",
+  "webm",
+  "avi",
+  "wmv",
+  "m4v",
+  "3gp",
+  "flv",
+  "ts",
+]);
+
+function guessConflictMediaType(name: string): "image" | "video" {
+  const dot = name.lastIndexOf(".");
+  if (dot < 0) return "image";
+  const ext = name.slice(dot + 1).toLowerCase();
+  return VIDEO_EXT_SET.has(ext) ? "video" : "image";
+}
+
 export function FileConflictModal() {
   const t = useT();
   const language = useAppStore((s) => s.language);
@@ -64,7 +84,20 @@ export function FileConflictModal() {
       setBusy(true);
       try {
         const count = await executeResolvedConflict(pending, nextMap);
-        if (count > 0) {
+        const afterState = useGalleryStore.getState();
+        if (pending.kind === "extract") {
+          if (
+            afterState.pendingConflict === null &&
+            afterState.pendingExtractPassword === null
+          ) {
+            showToast(
+              t.toasts.extracted.replace(
+                "{count}",
+                String(pending.totalArchives ?? 1),
+              ),
+            );
+          }
+        } else if (count > 0) {
           const msg =
             pending.kind === "web_drop"
               ? t.toasts.browserDropSaved
@@ -140,7 +173,7 @@ export function FileConflictModal() {
                     path={conflict.sourcePath}
                     mtime={conflict.sourceModifiedAt}
                     size={conflict.sourceSize}
-                    mediaType="image"
+                    mediaType={guessConflictMediaType(conflict.sourceName)}
                     alt={conflict.sourceName}
                   />
                 )}
@@ -177,7 +210,7 @@ export function FileConflictModal() {
                     path={conflict.destPath}
                     mtime={conflict.destModifiedAt}
                     size={conflict.destSize}
-                    mediaType="image"
+                    mediaType={guessConflictMediaType(conflict.sourceName)}
                     alt={conflict.sourceName}
                   />
                 )}

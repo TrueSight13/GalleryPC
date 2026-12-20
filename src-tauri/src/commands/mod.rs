@@ -245,6 +245,53 @@ pub async fn clipboard_check_paste_conflicts(
     .map_err(|e| e.to_string())
 }
 
+fn is_replace_resolution(
+    resolutions: Option<&HashMap<String, String>>,
+    src: &str,
+) -> bool {
+    let norm = db::normalize_path(Path::new(src));
+    resolutions
+        .and_then(|map| {
+            map.get(&norm.to_lowercase())
+                .or_else(|| map.get(&norm))
+                .or_else(|| map.get(src))
+        })
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("replace"))
+}
+
+fn push_transfer_undo(
+    state: &State<'_, AppState>,
+    moved_pairs: &[(String, String)],
+    is_move: bool,
+    resolutions: Option<&HashMap<String, String>>,
+) {
+    let undoable: Vec<(String, String)> = moved_pairs
+        .iter()
+        .filter(|(src, dst)| {
+            !is_replace_resolution(resolutions, src) && (!is_move || !src.eq_ignore_ascii_case(dst))
+        })
+        .map(|(src, dst)| {
+            (
+                db::normalize_path(Path::new(src)),
+                db::normalize_path(Path::new(dst)),
+            )
+        })
+        .collect();
+    if undoable.is_empty() {
+        return;
+    }
+    if let Ok(mut mgr) = state.undo_manager.lock() {
+        if is_move {
+            mgr.push(file_ops::undo::UndoEntry::Move { pairs: undoable });
+        } else {
+            mgr.push(file_ops::undo::UndoEntry::Copy {
+                created_paths: undoable.into_iter().map(|(_, dst)| dst).collect(),
+                trashed_after_ts: None,
+            });
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn clipboard_paste(
     target_dir: String,
@@ -254,45 +301,52 @@ pub async fn clipboard_paste(
 ) -> Result<PasteResult, String> {
     let db_path = state.db_path.clone();
     let app_clone = app.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || -> Result<PasteResult, String> {
-        let (src_paths, is_cut) = win32::clipboard_get_files()?;
-        if src_paths.is_empty() {
-            return Err("Clipboard does not contain files".to_string());
-        }
+    let res_for_work = resolutions.clone();
+    let (res, moved_pairs) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(PasteResult, Vec<(String, String)>), String> {
+            let (src_paths, is_cut) = win32::clipboard_get_files()?;
+            if src_paths.is_empty() {
+                return Err("Clipboard does not contain files".to_string());
+            }
 
-        let moved_pairs = file_ops::copy_or_move_items_with_pairs(
-            &src_paths,
-            Path::new(&target_dir),
-            is_cut,
-            resolutions.as_ref(),
-        )?;
-        if is_cut && !moved_pairs.is_empty() {
-            if let Ok(mut conn) = db::open_connection(&db_path) {
-                for (src, dst) in &moved_pairs {
-                    if !src.eq_ignore_ascii_case(dst) {
-                        let _ = db::update_path_after_rename(&mut conn, src, dst);
+            let moved_pairs = file_ops::copy_or_move_items_with_pairs(
+                &src_paths,
+                Path::new(&target_dir),
+                is_cut,
+                res_for_work.as_ref(),
+            )?;
+            if is_cut && !moved_pairs.is_empty() {
+                if let Ok(mut conn) = db::open_connection(&db_path) {
+                    for (src, dst) in &moved_pairs {
+                        if !src.eq_ignore_ascii_case(dst) {
+                            let _ = db::update_path_after_rename(&mut conn, src, dst);
+                        }
                     }
                 }
             }
-        }
-        let pasted_paths: Vec<String> = moved_pairs.into_iter().map(|(_, dst)| dst).collect();
-        if is_cut && !pasted_paths.is_empty() {
-            // Clear Cut effect by replacing clipboard with Copy of pasted files
-            let _ = win32::clipboard_set_files(&pasted_paths, false);
-        }
+            let pasted_paths: Vec<String> = moved_pairs.iter().map(|(_, dst)| dst.clone()).collect();
+            if is_cut && !pasted_paths.is_empty() {
+                // Clear Cut effect by replacing clipboard with Copy of pasted files
+                let _ = win32::clipboard_set_files(&pasted_paths, false);
+            }
 
-        let mut affected = src_paths;
-        affected.push(target_dir);
-        rescan_affected_roots_by_path(&db_path, &app_clone, &affected)?;
+            let mut affected = src_paths;
+            affected.push(target_dir);
+            rescan_affected_roots_by_path(&db_path, &app_clone, &affected)?;
 
-        Ok(PasteResult {
-            pasted_paths,
-            is_cut,
-        })
-    })
+            Ok((
+                PasteResult {
+                    pasted_paths,
+                    is_cut,
+                },
+                moved_pairs,
+            ))
+        },
+    )
     .await
     .map_err(|e| e.to_string())??;
 
+    push_transfer_undo(&state, &moved_pairs, res.is_cut, resolutions.as_ref());
     let _ = app.emit("library-updated", ());
     Ok(res)
 }
@@ -301,6 +355,7 @@ pub async fn clipboard_paste(
 pub async fn file_create_folder(
     parent_dir: String,
     name: String,
+    state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<String, String> {
     let created = tauri::async_runtime::spawn_blocking(move || {
@@ -308,6 +363,12 @@ pub async fn file_create_folder(
     })
     .await
     .map_err(|e| e.to_string())??;
+    if let Ok(mut mgr) = state.undo_manager.lock() {
+        mgr.push(file_ops::undo::UndoEntry::CreateFolder {
+            path: db::normalize_path(Path::new(&created)),
+            trashed_after_ts: None,
+        });
+    }
     let _ = app.emit("library-updated", ());
     Ok(created)
 }
@@ -331,6 +392,16 @@ pub async fn file_rename(
     .await
     .map_err(|e| e.to_string())??;
 
+    let old_norm = db::normalize_path(Path::new(&old_path));
+    let new_norm = db::normalize_path(Path::new(&new_path));
+    if !old_norm.eq(&new_norm) {
+        if let Ok(mut mgr) = state.undo_manager.lock() {
+            mgr.push(file_ops::undo::UndoEntry::Rename {
+                pairs: vec![(old_norm, new_norm)],
+            });
+        }
+    }
+
     let db_path = state.db_path.clone();
     let app_clone = app.clone();
     let affected = vec![old_path, new_path.clone()];
@@ -345,6 +416,47 @@ pub async fn file_rename(
 }
 
 #[tauri::command]
+pub async fn file_rename_batch(
+    paths: Vec<String>,
+    base_name: String,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<Vec<(String, String)>, String> {
+    let db_path = state.db_path.clone();
+    let app_clone = app.clone();
+    let pairs = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<(String, String)>, String> {
+        let pairs = file_ops::rename_batch(&paths, &base_name)?;
+        if let Ok(mut conn) = db::open_connection(&db_path) {
+            for (old_p, new_p) in &pairs {
+                if !old_p.eq(new_p) {
+                    let _ = db::update_path_after_rename(&mut conn, old_p, new_p);
+                }
+            }
+        }
+        let mut affected = Vec::with_capacity(pairs.len() * 2);
+        for (old_p, new_p) in &pairs {
+            affected.push(old_p.clone());
+            affected.push(new_p.clone());
+        }
+        rescan_affected_roots_by_path(&db_path, &app_clone, &affected)?;
+        Ok(pairs)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if !pairs.is_empty() {
+        if let Ok(mut mgr) = state.undo_manager.lock() {
+            mgr.push(file_ops::undo::UndoEntry::Rename {
+                pairs: pairs.clone(),
+            });
+        }
+    }
+
+    let _ = app.emit("library-updated", ());
+    Ok(pairs)
+}
+
+#[tauri::command]
 pub async fn file_delete(
     paths: Vec<String>,
     permanent: bool,
@@ -353,15 +465,172 @@ pub async fn file_delete(
 ) -> Result<usize, String> {
     let db_path = state.db_path.clone();
     let app_clone = app.clone();
-    let deleted = tauri::async_runtime::spawn_blocking(move || -> Result<usize, String> {
-        let deleted = file_ops::delete_items(&paths, permanent)?;
+    let before_ts = db::now_unix_secs().saturating_sub(2);
+    let deleted_paths = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<String>, String> {
+        let deleted = file_ops::delete_items_returning_existing(&paths, permanent)?;
         rescan_affected_roots_by_path(&db_path, &app_clone, &paths)?;
         Ok(deleted)
     })
     .await
     .map_err(|e| e.to_string())??;
+
+    if !permanent && !deleted_paths.is_empty() {
+        if let Ok(mut mgr) = state.undo_manager.lock() {
+            mgr.push(file_ops::undo::UndoEntry::RecycleDelete {
+                paths: deleted_paths.clone(),
+                deleted_after_ts: before_ts,
+            });
+        }
+    }
+
     let _ = app.emit("library-updated", ());
-    Ok(deleted)
+    Ok(deleted_paths.len())
+}
+
+#[tauri::command]
+pub fn get_undo_state(state: State<'_, AppState>) -> file_ops::undo::UndoState {
+    state
+        .undo_manager
+        .lock()
+        .map(|m| m.state())
+        .unwrap_or(file_ops::undo::UndoState {
+            can_undo: false,
+            undo_kind: None,
+            can_redo: false,
+            redo_kind: None,
+        })
+}
+
+#[tauri::command]
+pub async fn undo_last_action(
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<Option<file_ops::undo::UndoRedoOutcome>, String> {
+    let Some(mut entry) = state.undo_manager.lock().ok().and_then(|mut m| m.pop_undo()) else {
+        return Ok(None);
+    };
+
+    let db_path = state.db_path.clone();
+    let app_clone = app.clone();
+    let exec_res = tauri::async_runtime::spawn_blocking(
+        move || -> (file_ops::undo::UndoEntry, Result<file_ops::undo::UndoExecResult, String>) {
+            let r = file_ops::undo::apply_undo(&mut entry);
+            if let Ok(ref ok) = r {
+                if !ok.renamed_pairs.is_empty() {
+                    if let Ok(mut conn) = db::open_connection(&db_path) {
+                        for (src, dst) in &ok.renamed_pairs {
+                            if !src.eq(dst) {
+                                let _ = db::update_path_after_rename(&mut conn, src, dst);
+                            }
+                        }
+                    }
+                }
+                let _ = rescan_affected_roots_by_path(&db_path, &app_clone, &ok.affected_paths);
+            }
+            (entry, r)
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let (returned_entry, result) = exec_res;
+    match result {
+        Ok(ok) => {
+            let next_state = state
+                .undo_manager
+                .lock()
+                .map(|mut m| {
+                    m.commit_undone(returned_entry);
+                    m.state()
+                })
+                .unwrap_or(file_ops::undo::UndoState {
+                    can_undo: false,
+                    undo_kind: None,
+                    can_redo: false,
+                    redo_kind: None,
+                });
+            let _ = app.emit("library-updated", ());
+            Ok(Some(file_ops::undo::UndoRedoOutcome {
+                action_kind: ok.action_kind,
+                count: ok.count,
+                renamed_pairs: ok.renamed_pairs,
+                affected_paths: ok.affected_paths,
+                state: next_state,
+            }))
+        }
+        Err(err) => {
+            if let Ok(mut m) = state.undo_manager.lock() {
+                m.restore_undo(returned_entry);
+            }
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn redo_last_action(
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<Option<file_ops::undo::UndoRedoOutcome>, String> {
+    let Some(mut entry) = state.undo_manager.lock().ok().and_then(|mut m| m.pop_redo()) else {
+        return Ok(None);
+    };
+
+    let db_path = state.db_path.clone();
+    let app_clone = app.clone();
+    let exec_res = tauri::async_runtime::spawn_blocking(
+        move || -> (file_ops::undo::UndoEntry, Result<file_ops::undo::UndoExecResult, String>) {
+            let r = file_ops::undo::apply_redo(&mut entry);
+            if let Ok(ref ok) = r {
+                if !ok.renamed_pairs.is_empty() {
+                    if let Ok(mut conn) = db::open_connection(&db_path) {
+                        for (src, dst) in &ok.renamed_pairs {
+                            if !src.eq(dst) {
+                                let _ = db::update_path_after_rename(&mut conn, src, dst);
+                            }
+                        }
+                    }
+                }
+                let _ = rescan_affected_roots_by_path(&db_path, &app_clone, &ok.affected_paths);
+            }
+            (entry, r)
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let (returned_entry, result) = exec_res;
+    match result {
+        Ok(ok) => {
+            let next_state = state
+                .undo_manager
+                .lock()
+                .map(|mut m| {
+                    m.commit_redone(returned_entry);
+                    m.state()
+                })
+                .unwrap_or(file_ops::undo::UndoState {
+                    can_undo: false,
+                    undo_kind: None,
+                    can_redo: false,
+                    redo_kind: None,
+                });
+            let _ = app.emit("library-updated", ());
+            Ok(Some(file_ops::undo::UndoRedoOutcome {
+                action_kind: ok.action_kind,
+                count: ok.count,
+                renamed_pairs: ok.renamed_pairs,
+                affected_paths: ok.affected_paths,
+                state: next_state,
+            }))
+        }
+        Err(err) => {
+            if let Ok(mut m) = state.undo_manager.lock() {
+                m.restore_redo(returned_entry);
+            }
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -388,30 +657,35 @@ pub async fn file_move_or_copy(
 ) -> Result<Vec<String>, String> {
     let db_path = state.db_path.clone();
     let app_clone = app.clone();
-    let moved = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<String>, String> {
-        let moved_pairs = file_ops::copy_or_move_items_with_pairs(
-            &source_paths,
-            Path::new(&target_dir),
-            is_move,
-            resolutions.as_ref(),
-        )?;
-        if is_move && !moved_pairs.is_empty() {
-            if let Ok(mut conn) = db::open_connection(&db_path) {
-                for (src, dst) in &moved_pairs {
-                    if !src.eq_ignore_ascii_case(dst) {
-                        let _ = db::update_path_after_rename(&mut conn, src, dst);
+    let res_for_work = resolutions.clone();
+    let (moved, moved_pairs) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(Vec<String>, Vec<(String, String)>), String> {
+            let moved_pairs = file_ops::copy_or_move_items_with_pairs(
+                &source_paths,
+                Path::new(&target_dir),
+                is_move,
+                res_for_work.as_ref(),
+            )?;
+            if is_move && !moved_pairs.is_empty() {
+                if let Ok(mut conn) = db::open_connection(&db_path) {
+                    for (src, dst) in &moved_pairs {
+                        if !src.eq_ignore_ascii_case(dst) {
+                            let _ = db::update_path_after_rename(&mut conn, src, dst);
+                        }
                     }
                 }
             }
-        }
-        let moved: Vec<String> = moved_pairs.into_iter().map(|(_, dst)| dst).collect();
-        let mut affected = source_paths;
-        affected.push(target_dir);
-        rescan_affected_roots_by_path(&db_path, &app_clone, &affected)?;
-        Ok(moved)
-    })
+            let moved: Vec<String> = moved_pairs.iter().map(|(_, dst)| dst.clone()).collect();
+            let mut affected = source_paths;
+            affected.push(target_dir);
+            rescan_affected_roots_by_path(&db_path, &app_clone, &affected)?;
+            Ok((moved, moved_pairs))
+        },
+    )
     .await
     .map_err(|e| e.to_string())??;
+
+    push_transfer_undo(&state, &moved_pairs, is_move, resolutions.as_ref());
     let _ = app.emit("library-updated", ());
     Ok(moved)
 }
@@ -689,22 +963,57 @@ pub async fn file_extract_archives(
     password: Option<String>,
     state: State<'_, AppState>,
     app: AppHandle,
-) -> Result<Vec<String>, String> {
+) -> Result<file_ops::ExtractResult, String> {
     let db_path = state.db_path.clone();
     let app_clone = app.clone();
-    let dests = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<String>, String> {
-        let dests =
-            file_ops::extract_archives_with_password(&paths, into_subfolder, password.as_deref())?;
-        let mut affected = paths;
-        affected.extend(dests.iter().cloned());
-        rescan_affected_roots_by_path(&db_path, &app_clone, &affected)?;
-        Ok(dests)
+    let res = tauri::async_runtime::spawn_blocking(
+        move || -> Result<file_ops::ExtractResult, String> {
+            let result = file_ops::extract_archives_with_password(
+                &paths,
+                into_subfolder,
+                password.as_deref(),
+            )?;
+            if let file_ops::ExtractResult::Done { ref destinations } = result {
+                let mut affected = paths;
+                affected.extend(destinations.iter().cloned());
+                rescan_affected_roots_by_path(&db_path, &app_clone, &affected)?;
+            }
+            Ok(result)
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if matches!(res, file_ops::ExtractResult::Done { .. }) {
+        let _ = app.emit("library-updated", ());
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn file_commit_extract_stage(
+    stage_dir: String,
+    target_dir: String,
+    resolutions: Option<HashMap<String, String>>,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<usize, String> {
+    let db_path = state.db_path.clone();
+    let app_clone = app.clone();
+    let moved = tauri::async_runtime::spawn_blocking(move || -> Result<usize, String> {
+        let moved = file_ops::commit_staged_extract(
+            Path::new(&stage_dir),
+            Path::new(&target_dir),
+            resolutions.as_ref(),
+        )?;
+        rescan_affected_roots_by_path(&db_path, &app_clone, &[target_dir])?;
+        Ok(moved)
     })
     .await
     .map_err(|e| e.to_string())??;
 
     let _ = app.emit("library-updated", ());
-    Ok(dests)
+    Ok(moved)
 }
 
 #[derive(Debug, Clone, Serialize)]

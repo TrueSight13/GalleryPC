@@ -20,10 +20,13 @@ import {
   Pin,
   PinOff,
   PlusSquare,
+  Redo2,
   Scissors,
   Trash2,
+  Undo2,
 } from "lucide-react";
 import { useT } from "@/i18n";
+import { orderSelectedEntries } from "@/lib/pathSelection";
 import {
   winOpenDefaultApp,
   winOpenProperties,
@@ -45,8 +48,12 @@ export function ContextMenu() {
 
   const folders = useGalleryStore((s) => s.folders);
   const items = useGalleryStore((s) => s.items);
+  const subfolders = useGalleryStore((s) => s.subfolders);
   const archives = useGalleryStore((s) => s.archives);
   const selectedPaths = useGalleryStore((s) => s.selectedPaths);
+  const undoState = useGalleryStore((s) => s.undoState);
+  const undoAction = useGalleryStore((s) => s.undoAction);
+  const redoAction = useGalleryStore((s) => s.redoAction);
   const contextMenu = useGalleryStore((s) => s.contextMenu);
   const setContextMenu = useGalleryStore((s) => s.setContextMenu);
   const setLightboxIndex = useGalleryStore((s) => s.setLightboxIndex);
@@ -651,6 +658,69 @@ export function ContextMenu() {
         <span>{t.actions.paste}</span>
       </button>
 
+      {contextMenu.kind === "empty" && (
+        <>
+          <button
+            type="button"
+            disabled={!undoState.canUndo}
+            onClick={() =>
+              runAndClose(async () => {
+                try {
+                  const outcome = await undoAction();
+                  if (!outcome) return;
+                  showToast(
+                    t.toasts.undone
+                      .replace("{action}", t.actions.undoKinds[outcome.actionKind])
+                      .replace("{count}", String(outcome.count)),
+                  );
+                } catch (err) {
+                  showToast(String(err), "error");
+                }
+              })
+            }
+            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-neutral-700 hover:bg-neutral-100 disabled:pointer-events-none disabled:opacity-40 dark:text-neutral-200 dark:hover:bg-neutral-800"
+          >
+            <Undo2 className="h-3.5 w-3.5" />
+            <span className="truncate">
+              {undoState.canUndo && undoState.undoKind
+                ? `${t.actions.undo} ${t.actions.undoKinds[undoState.undoKind]} (Ctrl+Z)`
+                : `${t.actions.undo} (Ctrl+Z)`}
+            </span>
+          </button>
+
+          {undoState.canRedo && (
+            <button
+              type="button"
+              onClick={() =>
+                runAndClose(async () => {
+                  try {
+                    const outcome = await redoAction();
+                    if (!outcome) return;
+                    showToast(
+                      t.toasts.redone
+                        .replace("{action}", t.actions.undoKinds[outcome.actionKind])
+                        .replace("{count}", String(outcome.count)),
+                    );
+                  } catch (err) {
+                    showToast(String(err), "error");
+                  }
+                })
+              }
+              className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-neutral-700 hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-neutral-800"
+            >
+              <Redo2 className="h-3.5 w-3.5" />
+              <span className="truncate">
+                {undoState.redoKind
+                  ? `${t.actions.redo} ${t.actions.undoKinds[undoState.redoKind]} (Ctrl+Y)`
+                  : `${t.actions.redo} (Ctrl+Y)`}
+              </span>
+            </button>
+          )}
+
+          <div className="my-1 border-t border-neutral-200 dark:border-neutral-800" />
+        </>
+      )}
+
       {activeNav === "folder" && activeFolderPath && (
         <button
           type="button"
@@ -687,17 +757,36 @@ export function ContextMenu() {
             )}
 
             {(selectedArray.length === 1 ||
+              (selectedArray.length > 1 && activeNav !== "this_pc") ||
               contextMenu.kind === "subfolder" ||
               contextMenu.kind === "archive") && (
               <button
                 type="button"
                 onClick={() =>
-                  runAndClose(() =>
-                    setRenameTarget({
-                      path: primaryPath,
-                      currentName: primaryName,
-                    }),
-                  )
+                  runAndClose(() => {
+                    const ordered =
+                      selectedArray.length > 1 && activeNav !== "this_pc"
+                        ? orderSelectedEntries(
+                            selectedPaths,
+                            archives,
+                            subfolders,
+                            items,
+                            true,
+                          )
+                        : [];
+                    if (ordered.length > 1) {
+                      setRenameTarget({
+                        path: ordered[0].path,
+                        currentName: ordered[0].name,
+                        paths: ordered.map((x) => x.path),
+                      });
+                    } else {
+                      setRenameTarget({
+                        path: primaryPath,
+                        currentName: primaryName,
+                      });
+                    }
+                  })
                 }
                 className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-neutral-700 hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-neutral-800"
               >

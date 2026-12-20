@@ -1,3 +1,4 @@
+pub mod undo;
 pub mod video_trim;
 
 use serde::Serialize;
@@ -7,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 const WEB_STAGE_PREFIX: &str = "gallerypc_web_stage_";
+const EXTRACT_STAGE_PREFIX: &str = ".__gallerypc_extract_";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +29,20 @@ pub struct ConflictEntry {
 pub enum WebSaveResult {
     Saved { path: String },
     Conflict { conflict: ConflictEntry },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum ExtractResult {
+    Done {
+        destinations: Vec<String>,
+    },
+    Conflict {
+        stage_dir: String,
+        target_dir: String,
+        remaining_archives: Vec<String>,
+        conflicts: Vec<ConflictEntry>,
+    },
 }
 
 fn build_conflict_entry(src: &Path, dest: &Path, file_name: String) -> ConflictEntry {
@@ -60,17 +76,29 @@ fn move_file_cross_volume(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Removes temporary staging folders created for conflicting web-browser drops.
+/// Removes temporary staging folders created for conflicting web-browser drops or archive extraction.
 pub fn cleanup_staged_files(paths: &[String]) {
     let temp_root = crate::db::normalize_path(&std::env::temp_dir());
     for raw in paths {
         let p = Path::new(raw);
+        if p.is_dir()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(EXTRACT_STAGE_PREFIX))
+        {
+            let _ = fs::remove_dir_all(p);
+            continue;
+        }
         let Some(stage_dir) = p.parent() else {
             continue;
         };
         let Some(stage_name) = stage_dir.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if stage_name.starts_with(EXTRACT_STAGE_PREFIX) {
+            let _ = fs::remove_dir_all(stage_dir);
+            continue;
+        }
         let Some(stage_parent) = stage_dir.parent() else {
             continue;
         };
@@ -274,28 +302,285 @@ pub fn rename_item(old_path: &Path, new_name: &str) -> Result<String, String> {
     Ok(dest.to_string_lossy().into_owned())
 }
 
-pub fn delete_items(paths: &[String], permanent: bool) -> Result<usize, String> {
-    let existing: Vec<&String> = paths.iter().filter(|p| Path::new(p).exists()).collect();
+pub fn delete_items_returning_existing(
+    paths: &[String],
+    permanent: bool,
+) -> Result<Vec<String>, String> {
+    let existing: Vec<String> = paths
+        .iter()
+        .filter(|p| Path::new(p).exists())
+        .map(|p| crate::db::normalize_path(Path::new(p)))
+        .collect();
     if existing.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
 
     if !permanent {
-        trash::delete_all(&existing).map_err(|e| format!("Recycle Bin delete failed: {e}"))?;
-        return Ok(existing.len());
+        let refs: Vec<&String> = existing.iter().collect();
+        trash::delete_all(&refs).map_err(|e| format!("Recycle Bin delete failed: {e}"))?;
+        return Ok(existing);
     }
 
-    let mut deleted = 0usize;
-    for p in existing {
+    for p in &existing {
         let path = Path::new(p);
         if path.is_dir() {
             fs::remove_dir_all(path).map_err(|e| format!("Permanent delete failed: {e}"))?;
         } else {
             fs::remove_file(path).map_err(|e| format!("Permanent delete failed: {e}"))?;
         }
-        deleted += 1;
     }
-    Ok(deleted)
+    Ok(existing)
+}
+
+pub fn delete_items(paths: &[String], permanent: bool) -> Result<usize, String> {
+    delete_items_returning_existing(paths, permanent).map(|deleted| deleted.len())
+}
+
+pub fn undo_create_folder(path: &Path) -> Result<bool, String> {
+    if !path.exists() {
+        return Err("Folder no longer exists".to_string());
+    }
+    if !path.is_dir() {
+        return Err("Path is not a folder".to_string());
+    }
+    let is_empty = fs::read_dir(path)
+        .map_err(|e| format!("Failed to read folder: {e}"))?
+        .next()
+        .is_none();
+    if is_empty {
+        fs::remove_dir(path).map_err(|e| format!("Failed to remove empty folder: {e}"))?;
+        Ok(false)
+    } else {
+        trash::delete(path).map_err(|e| format!("Failed to move folder to Recycle Bin: {e}"))?;
+        Ok(true)
+    }
+}
+
+pub fn rename_pairs_two_phase(pairs: &[(String, String)]) -> Result<(), String> {
+    use std::collections::HashSet;
+
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let old_keys: HashSet<String> = pairs
+        .iter()
+        .map(|(old_p, _)| crate::db::normalize_path(Path::new(old_p)).to_lowercase())
+        .collect();
+    let mut seen_new_keys: HashSet<String> = HashSet::new();
+
+    for (old_p, new_p) in pairs {
+        let old_path = Path::new(old_p);
+        let new_path = Path::new(new_p);
+        if !old_path.exists() {
+            return Err(format!("Source item no longer exists: {old_p}"));
+        }
+        let new_key = crate::db::normalize_path(new_path).to_lowercase();
+        if !seen_new_keys.insert(new_key.clone()) {
+            return Err(format!("Duplicate target name: {new_p}"));
+        }
+        if new_path.exists() && !old_keys.contains(&new_key) {
+            let name = new_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| new_p.clone());
+            return Err(format!(
+                "Cannot undo/redo: destination already exists ({name})"
+            ));
+        }
+    }
+
+    // Phase 1: move every changing item to a unique sibling temp path to avoid cyclic collisions
+    let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(pairs.len());
+    for (old_p, new_p) in pairs {
+        if old_p == new_p {
+            continue;
+        }
+        let old_path = Path::new(old_p);
+        let new_path = Path::new(new_p);
+        let parent = old_path
+            .parent()
+            .ok_or_else(|| "Cannot determine parent directory".to_string())?;
+        let tmp_path = parent.join(format!(
+            ".__gallerypc_ren_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        if let Err(e) = fs::rename(old_path, &tmp_path) {
+            for (orig, tmp, _) in staged.iter().rev() {
+                let _ = fs::rename(tmp, orig);
+            }
+            return Err(format!("Failed to rename: {e}"));
+        }
+        staged.push((old_path.to_path_buf(), tmp_path, new_path.to_path_buf()));
+    }
+
+    // Phase 2: move each temp path to its final destination
+    let mut committed: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(staged.len());
+    for (idx, (orig, tmp, target)) in staged.iter().enumerate() {
+        if let Err(e) = fs::rename(tmp, target) {
+            for (c_orig, c_target) in committed.iter().rev() {
+                let _ = fs::rename(c_target, c_orig);
+            }
+            for (rem_orig, rem_tmp, _) in staged[idx..].iter().rev() {
+                let _ = fs::rename(rem_tmp, rem_orig);
+            }
+            return Err(format!("Failed to rename: {e}"));
+        }
+        committed.push((orig.clone(), target.clone()));
+    }
+    Ok(())
+}
+
+pub fn rename_batch(paths: &[String], base_name: &str) -> Result<Vec<(String, String)>, String> {
+    use std::collections::HashSet;
+
+    let clean_base = validate_single_name(base_name)?;
+    let mut existing: Vec<PathBuf> = Vec::new();
+    let mut seen_src: HashSet<String> = HashSet::new();
+    for raw in paths {
+        let p = Path::new(raw);
+        if !p.exists() {
+            continue;
+        }
+        let norm = crate::db::normalize_path(p);
+        let key = norm.to_lowercase();
+        if seen_src.insert(key) {
+            existing.push(PathBuf::from(norm));
+        }
+    }
+    if existing.is_empty() {
+        return Err("No valid items to rename".to_string());
+    }
+    if existing.len() == 1 {
+        let old = existing[0].to_string_lossy().into_owned();
+        let new = rename_item(&existing[0], &clean_base)?;
+        return Ok(vec![(old, new)]);
+    }
+
+    let batch_src_keys: HashSet<String> = existing
+        .iter()
+        .map(|p| crate::db::normalize_path(p).to_lowercase())
+        .collect();
+    let mut reserved_dest_keys: HashSet<String> = HashSet::new();
+    let mut pairs: Vec<(String, String)> = Vec::with_capacity(existing.len());
+
+    for src in &existing {
+        let parent = src
+            .parent()
+            .ok_or_else(|| "Cannot determine parent directory".to_string())?;
+        let ext = if src.is_dir() {
+            String::new()
+        } else {
+            src.extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_default()
+        };
+
+        let mut chosen: Option<PathBuf> = None;
+        for idx in 1..=99999 {
+            let candidate = parent.join(format!("{clean_base} ({idx}){ext}"));
+            let cand_key = crate::db::normalize_path(&candidate).to_lowercase();
+            if reserved_dest_keys.contains(&cand_key) {
+                continue;
+            }
+            if !candidate.exists() || batch_src_keys.contains(&cand_key) {
+                reserved_dest_keys.insert(cand_key);
+                chosen = Some(candidate);
+                break;
+            }
+        }
+        let dest = chosen.ok_or_else(|| "Could not allocate unique batch filename".to_string())?;
+        pairs.push((
+            crate::db::normalize_path(src),
+            crate::db::normalize_path(&dest),
+        ));
+    }
+
+    rename_pairs_two_phase(&pairs)?;
+    Ok(pairs)
+}
+
+pub fn move_pairs_strict(pairs: &[(String, String)]) -> Result<(), String> {
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    for (src_s, dst_s) in pairs {
+        let src = Path::new(src_s);
+        let dst = Path::new(dst_s);
+        if !src.exists() {
+            return Err(format!("Source item no longer exists: {src_s}"));
+        }
+        if dst.exists() {
+            let name = dst
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dst_s.clone());
+            return Err(format!(
+                "Cannot undo/redo: destination already exists ({name})"
+            ));
+        }
+    }
+    for (src_s, dst_s) in pairs {
+        let src = Path::new(src_s);
+        let dst = Path::new(dst_s);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create destination folder: {e}"))?;
+        }
+        transfer_single_item(src, dst, true, None, |p| {
+            if p.is_dir() {
+                fs::remove_dir_all(p).map_err(|e| format!("Cleanup failed: {e}"))
+            } else {
+                fs::remove_file(p).map_err(|e| format!("Source cleanup failed: {e}"))
+            }
+        })?;
+    }
+    Ok(())
+}
+
+pub fn restore_from_recycle_bin(paths: &[String], deleted_after_ts: i64) -> Result<usize, String> {
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    for raw in paths {
+        let p = Path::new(raw);
+        if p.exists() {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| raw.clone());
+            return Err(format!(
+                "Cannot undo delete: an item already exists at {name}"
+            ));
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let all_items = trash::os_limited::list()
+            .map_err(|e| format!("Failed to inspect Recycle Bin: {e}"))?;
+        let matched = undo::select_matching_trash_items(&all_items, paths, deleted_after_ts);
+        if matched.is_empty() {
+            return Err(
+                "Cannot undo: deleted items are no longer in the Windows Recycle Bin".to_string(),
+            );
+        }
+        for item in &matched {
+            if !item.original_parent.exists() {
+                fs::create_dir_all(&item.original_parent)
+                    .map_err(|e| format!("Failed to recreate parent folder: {e}"))?;
+            }
+        }
+        let count = matched.len();
+        trash::os_limited::restore_all(matched)
+            .map_err(|e| format!("Failed to restore from Recycle Bin: {e}"))?;
+        return Ok(count);
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = deleted_after_ts;
+        Err("Recycle Bin restore is not supported on this platform".to_string())
+    }
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
@@ -614,10 +899,211 @@ fn classify_archive_failure(
     })
 }
 
+fn lookup_resolution(
+    resolutions: Option<&HashMap<String, String>>,
+    src: &Path,
+) -> ConflictResolution {
+    let src_norm = crate::db::normalize_path(src);
+    let raw = src.to_string_lossy();
+    resolutions
+        .and_then(|map| {
+            map.get(&src_norm.to_lowercase())
+                .or_else(|| map.get(&src_norm))
+                .or_else(|| map.get(raw.as_ref()))
+        })
+        .map(|s| ConflictResolution::from_str(s))
+        .unwrap_or(ConflictResolution::KeepBoth)
+}
+
+pub fn collect_staged_extract_conflicts(stage_dir: &Path, target_dir: &Path) -> Vec<ConflictEntry> {
+    let mut conflicts = Vec::new();
+    for entry in walkdir::WalkDir::new(stage_dir)
+        .min_depth(1)
+        .sort_by_file_name()
+        .into_iter()
+        .flatten()
+    {
+        let Ok(rel) = entry.path().strip_prefix(stage_dir) else {
+            continue;
+        };
+        let dest = target_dir.join(rel);
+        if entry.file_type().is_dir() {
+            // Matching directories merge seamlessly; only flag if a file blocks creating the folder
+            if dest.exists() && dest.is_file() {
+                let rel_display = rel.to_string_lossy().replace('/', "\\");
+                conflicts.push(build_conflict_entry(entry.path(), &dest, rel_display));
+            }
+        } else if entry.file_type().is_file() && dest.exists() {
+            let rel_display = rel.to_string_lossy().replace('/', "\\");
+            conflicts.push(build_conflict_entry(entry.path(), &dest, rel_display));
+        }
+    }
+    conflicts
+}
+
+pub fn commit_staged_extract(
+    stage_dir: &Path,
+    target_dir: &Path,
+    resolutions: Option<&HashMap<String, String>>,
+) -> Result<usize, String> {
+    if !stage_dir.is_dir() {
+        return Ok(0);
+    }
+    let stage_is_valid = stage_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(EXTRACT_STAGE_PREFIX));
+    if !stage_is_valid {
+        return Err("Invalid extract staging folder".to_string());
+    }
+    if !target_dir.exists() || !target_dir.is_dir() {
+        let _ = fs::remove_dir_all(stage_dir);
+        return Err("Destination folder does not exist".to_string());
+    }
+
+    let mut moved_count = 0usize;
+    let mut skipped_dirs: Vec<PathBuf> = Vec::new();
+    let mut dir_remaps: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+    let map_dest = |rel: &Path, remaps: &[(PathBuf, PathBuf)]| -> PathBuf {
+        for (old_rel, new_dest) in remaps.iter().rev() {
+            if let Ok(rest) = rel.strip_prefix(old_rel) {
+                return new_dest.join(rest);
+            }
+        }
+        target_dir.join(rel)
+    };
+
+    let mut entries = Vec::new();
+    for entry in walkdir::WalkDir::new(stage_dir)
+        .min_depth(1)
+        .sort_by_file_name()
+        .into_iter()
+        .flatten()
+    {
+        entries.push(entry);
+    }
+
+    // Pass 1: create/merge directories (handling rare archive dir-vs-existing-file conflicts)
+    for entry in &entries {
+        if !entry.file_type().is_dir() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(stage_dir) else {
+            continue;
+        };
+        if skipped_dirs.iter().any(|s| rel.starts_with(s)) {
+            continue;
+        }
+        let dest = map_dest(rel, &dir_remaps);
+        if dest.is_dir() {
+            continue;
+        }
+        if dest.is_file() {
+            match lookup_resolution(resolutions, entry.path()) {
+                ConflictResolution::Skip => {
+                    skipped_dirs.push(rel.to_path_buf());
+                    continue;
+                }
+                ConflictResolution::Replace => {
+                    let parent = dest.parent().unwrap_or(target_dir);
+                    let bak = parent.join(format!(
+                        ".__gallerypc_replace_bak_{}",
+                        uuid::Uuid::new_v4().simple()
+                    ));
+                    fs::rename(&dest, &bak)
+                        .map_err(|e| format!("Failed to replace destination file with folder: {e}"))?;
+                    if let Err(e) = fs::create_dir_all(&dest) {
+                        let _ = fs::rename(&bak, &dest);
+                        return Err(format!("Failed to create extracted folder: {e}"));
+                    }
+                    let _ = fs::remove_file(&bak);
+                }
+                ConflictResolution::KeepBoth => {
+                    let parent = dest.parent().unwrap_or(target_dir);
+                    let name = dest
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Extracted".to_string());
+                    let unique = unique_dest_path(parent, &name);
+                    fs::create_dir_all(&unique)
+                        .map_err(|e| format!("Failed to create extracted folder: {e}"))?;
+                    dir_remaps.push((rel.to_path_buf(), unique));
+                }
+            }
+        } else {
+            fs::create_dir_all(&dest)
+                .map_err(|e| format!("Failed to create extracted folder: {e}"))?;
+        }
+    }
+
+    // Pass 2: move files respecting conflict resolutions (with backup before Replace)
+    let result: Result<(), String> = (|| {
+        for entry in &entries {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let src = entry.path();
+            let Ok(rel) = src.strip_prefix(stage_dir) else {
+                continue;
+            };
+            if skipped_dirs.iter().any(|s| rel.starts_with(s)) {
+                continue;
+            }
+            let direct_dest = map_dest(rel, &dir_remaps);
+            let dest_parent = direct_dest.parent().unwrap_or(target_dir);
+            fs::create_dir_all(dest_parent)
+                .map_err(|e| format!("Failed to create destination folder: {e}"))?;
+
+            if !direct_dest.exists() {
+                move_file_cross_volume(src, &direct_dest)?;
+                moved_count += 1;
+                continue;
+            }
+
+            match lookup_resolution(resolutions, src) {
+                ConflictResolution::Skip => continue,
+                ConflictResolution::Replace => {
+                    let bak = dest_parent.join(format!(
+                        ".__gallerypc_replace_bak_{}",
+                        uuid::Uuid::new_v4().simple()
+                    ));
+                    fs::rename(&direct_dest, &bak)
+                        .map_err(|e| format!("Failed to replace destination file: {e}"))?;
+                    if let Err(err) = move_file_cross_volume(src, &direct_dest) {
+                        let _ = fs::rename(&bak, &direct_dest);
+                        return Err(err);
+                    }
+                    let _ = if bak.is_dir() {
+                        fs::remove_dir_all(&bak)
+                    } else {
+                        fs::remove_file(&bak)
+                    };
+                    moved_count += 1;
+                }
+                ConflictResolution::KeepBoth => {
+                    let file_name = direct_dest
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "file".to_string());
+                    let unique = unique_dest_path(dest_parent, &file_name);
+                    move_file_cross_volume(src, &unique)?;
+                    moved_count += 1;
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    let _ = fs::remove_dir_all(stage_dir);
+    result?;
+    Ok(moved_count)
+}
+
 pub fn extract_archives(
     archive_paths: &[String],
     into_subfolder: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<ExtractResult, String> {
     extract_archives_with_password(archive_paths, into_subfolder, None)
 }
 
@@ -625,10 +1111,10 @@ pub fn extract_archives_with_password(
     archive_paths: &[String],
     into_subfolder: bool,
     password: Option<&str>,
-) -> Result<Vec<String>, String> {
+) -> Result<ExtractResult, String> {
     let active_pw = password.filter(|p| !p.is_empty());
     let mut destinations = Vec::new();
-    for raw in archive_paths {
+    for (idx, raw) in archive_paths.iter().enumerate() {
         let src = Path::new(raw);
         if !src.is_file() {
             continue;
@@ -636,8 +1122,20 @@ pub fn extract_archives_with_password(
         let Some(parent) = src.parent() else {
             continue;
         };
-        let created_target_dir = into_subfolder;
-        let dest_dir = if into_subfolder {
+        let stage_dir = if into_subfolder {
+            None
+        } else {
+            let stage = parent.join(format!(
+                "{EXTRACT_STAGE_PREFIX}{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            fs::create_dir_all(&stage)
+                .map_err(|e| format!("Failed to create extract staging folder: {e}"))?;
+            Some(stage)
+        };
+        let dest_dir = if let Some(ref stage) = stage_dir {
+            stage.clone()
+        } else {
             let stem = src
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -647,8 +1145,6 @@ pub fn extract_archives_with_password(
             fs::create_dir_all(&target)
                 .map_err(|e| format!("Failed to create extract folder: {e}"))?;
             target
-        } else {
-            parent.to_path_buf()
         };
 
         let ext_lower = src
@@ -657,16 +1153,11 @@ pub fn extract_archives_with_password(
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
         let tool = pick_archive_tool(&ext_lower);
-        let tar_stage_dir = if matches!(tool, ArchiveTool::Tar) && !into_subfolder {
-            let stage = parent.join(format!(
-                ".__gallerypc_extract_{}",
-                uuid::Uuid::new_v4().simple()
-            ));
-            fs::create_dir_all(&stage)
-                .map_err(|e| format!("Failed to create extract staging folder: {e}"))?;
-            Some(stage)
-        } else {
-            None
+
+        let cleanup_temp = || {
+            if into_subfolder || stage_dir.is_some() {
+                let _ = fs::remove_dir_all(&dest_dir);
+            }
         };
 
         let mut cmd = match &tool {
@@ -680,8 +1171,8 @@ pub fn extract_archives_with_password(
                 if !dst.ends_with(['\\', '/']) {
                     dst.push(std::path::MAIN_SEPARATOR);
                 }
-                let overwrite_flag = if into_subfolder { "-o+" } else { "-or" };
-                c.args(["x", "-y", overwrite_flag, "-idq"])
+                // Staging folder is always empty when extracting in place, so -o+ is safe
+                c.args(["x", "-y", "-o+", "-idq"])
                     .arg(pw_arg)
                     .arg("--")
                     .arg(src)
@@ -698,8 +1189,7 @@ pub fn extract_archives_with_password(
                 if !dst.ends_with(['\\', '/']) {
                     dst.push(std::path::MAIN_SEPARATOR);
                 }
-                let overwrite_flag = if into_subfolder { "-o+" } else { "-or" };
-                c.args(["x", "-ibck", "-inul", "-y", overwrite_flag])
+                c.args(["x", "-ibck", "-inul", "-y", "-o+"])
                     .arg(pw_arg)
                     .arg("--")
                     .arg(src)
@@ -712,11 +1202,7 @@ pub fn extract_archives_with_password(
                     Some(pw) => format!("-p{pw}"),
                     None => "-p".to_string(),
                 };
-                let mut args = vec!["x", "-y", "-bd", "-bb0"];
-                if !into_subfolder {
-                    args.push("-aou");
-                }
-                c.args(args)
+                c.args(["x", "-y", "-bd", "-bb0"])
                     .arg(pw_arg)
                     .arg(format!("-o{}", dest_dir.display()))
                     .arg("--")
@@ -728,19 +1214,13 @@ pub fn extract_archives_with_password(
                 let file = match fs::File::open(src) {
                     Ok(f) => f,
                     Err(e) => {
-                        if created_target_dir {
-                            let _ = fs::remove_dir_all(&dest_dir);
-                        }
-                        if let Some(ref stage) = tar_stage_dir {
-                            let _ = fs::remove_dir_all(stage);
-                        }
+                        cleanup_temp();
                         return Err(format!("Failed to open {}: {e}", src.display()));
                     }
                 };
-                let tar_dir = tar_stage_dir.as_deref().unwrap_or(&dest_dir);
                 let mut c = std::process::Command::new("tar.exe");
                 c.args(["-xf", "-"])
-                    .current_dir(tar_dir)
+                    .current_dir(&dest_dir)
                     .stdin(std::process::Stdio::from(file));
                 c
             }
@@ -755,22 +1235,12 @@ pub fn extract_archives_with_password(
         let output = match cmd.output() {
             Ok(out) => out,
             Err(e) => {
-                if created_target_dir {
-                    let _ = fs::remove_dir_all(&dest_dir);
-                }
-                if let Some(ref stage) = tar_stage_dir {
-                    let _ = fs::remove_dir_all(stage);
-                }
+                cleanup_temp();
                 return Err(format!("Failed to run archive extractor: {e}"));
             }
         };
         if !output.status.success() {
-            if created_target_dir {
-                let _ = fs::remove_dir_all(&dest_dir);
-            }
-            if let Some(ref stage) = tar_stage_dir {
-                let _ = fs::remove_dir_all(stage);
-            }
+            cleanup_temp();
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
             let combined = match (stderr.is_empty(), stdout.is_empty()) {
@@ -790,23 +1260,25 @@ pub fn extract_archives_with_password(
                 combined
             });
         }
-        if let Some(ref stage) = tar_stage_dir {
-            let staged_entries: Vec<String> = fs::read_dir(stage)
-                .map_err(|e| format!("Failed to read extract staging folder: {e}"))?
-                .flatten()
-                .map(|entry| entry.path().to_string_lossy().into_owned())
-                .collect();
-            let move_res = if staged_entries.is_empty() {
-                Ok(Vec::new())
+
+        if let Some(stage) = stage_dir {
+            let conflicts = collect_staged_extract_conflicts(&stage, parent);
+            if conflicts.is_empty() {
+                commit_staged_extract(&stage, parent, None)?;
+                destinations.push(parent.to_string_lossy().into_owned());
             } else {
-                copy_or_move_items_with_pairs(&staged_entries, parent, true, None)
-            };
-            let _ = fs::remove_dir_all(stage);
-            move_res?;
+                return Ok(ExtractResult::Conflict {
+                    stage_dir: crate::db::normalize_path(&stage),
+                    target_dir: crate::db::normalize_path(parent),
+                    remaining_archives: archive_paths[idx + 1..].to_vec(),
+                    conflicts,
+                });
+            }
+        } else {
+            destinations.push(dest_dir.to_string_lossy().into_owned());
         }
-        destinations.push(dest_dir.to_string_lossy().into_owned());
     }
-    Ok(destinations)
+    Ok(ExtractResult::Done { destinations })
 }
 
 fn sanitize_filename(raw: &str, fallback: &str) -> String {
@@ -1106,7 +1578,11 @@ mod tests {
         let status = create_cmd.status().expect("tar.exe create zip");
         assert!(status.success());
 
-        let dests = extract_archives(&[zip_path.to_string_lossy().into_owned()], true).unwrap();
+        let ExtractResult::Done { destinations: dests } =
+            extract_archives(&[zip_path.to_string_lossy().into_owned()], true).unwrap()
+        else {
+            panic!("Expected ExtractResult::Done");
+        };
         assert_eq!(dests.len(), 1);
         let extracted_file = Path::new(&dests[0]).join("hello.txt");
         assert!(extracted_file.is_file());
@@ -1349,7 +1825,11 @@ mod tests {
         let zip_path = root.join("测试_Ảnh_ảnh.zip");
         fs::rename(&ascii_zip, &zip_path).unwrap();
 
-        let dests = extract_archives(&[zip_path.to_string_lossy().into_owned()], true).unwrap();
+        let ExtractResult::Done { destinations: dests } =
+            extract_archives(&[zip_path.to_string_lossy().into_owned()], true).unwrap()
+        else {
+            panic!("Expected ExtractResult::Done");
+        };
         assert_eq!(dests.len(), 1);
         assert_eq!(fs::read(Path::new(&dests[0]).join("ok.txt")).unwrap(), b"hi");
 
@@ -1394,6 +1874,136 @@ mod tests {
             }
             WebSaveResult::Conflict { .. } => panic!("Expected Saved for _CON.png"),
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_extract_here_detects_nested_conflicts_and_commits_resolutions() {
+        let root = make_temp_dir("extract_conflicts");
+        let payload = root.join("payload");
+        let sub_payload = payload.join("sub");
+        fs::create_dir_all(&sub_payload).unwrap();
+        fs::write(payload.join("root_dup.jpg"), b"new-root-dup").unwrap();
+        fs::write(payload.join("root_skip.jpg"), b"new-root-skip").unwrap();
+        fs::write(payload.join("root_new.jpg"), b"fresh-root").unwrap();
+        fs::write(sub_payload.join("nested_dup.jpg"), b"new-nested-dup").unwrap();
+        fs::write(sub_payload.join("nested_new.jpg"), b"fresh-nested").unwrap();
+
+        let target = root.join("dest");
+        fs::create_dir_all(target.join("sub")).unwrap();
+        fs::write(target.join("root_dup.jpg"), b"old-root-dup").unwrap();
+        fs::write(target.join("root_skip.jpg"), b"old-root-skip").unwrap();
+        fs::write(target.join("sub").join("nested_dup.jpg"), b"old-nested-dup").unwrap();
+
+        let zip_path = target.join("pack.zip");
+        let mut create_cmd = std::process::Command::new("tar.exe");
+        create_cmd
+            .arg("-a")
+            .arg("-cf")
+            .arg(&zip_path)
+            .arg("-C")
+            .arg(&payload)
+            .arg("root_dup.jpg")
+            .arg("root_skip.jpg")
+            .arg("root_new.jpg")
+            .arg("sub");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            create_cmd.creation_flags(0x08000000);
+        }
+        assert!(create_cmd.status().expect("tar.exe create zip").success());
+
+        // 1. Cancel path: conflicts detected, cleanup removes staging dir and preserves destination
+        let cancel_res = extract_archives(&[zip_path.to_string_lossy().into_owned()], false).unwrap();
+        let (stage_cancel, conflicts_cancel) = match cancel_res {
+            ExtractResult::Conflict { stage_dir, conflicts, .. } => (stage_dir, conflicts),
+            ExtractResult::Done { .. } => panic!("Expected ExtractResult::Conflict"),
+        };
+        assert_eq!(conflicts_cancel.len(), 3);
+        assert!(conflicts_cancel.iter().any(|c| c.source_name == "root_dup.jpg"));
+        assert!(conflicts_cancel.iter().any(|c| c.source_name == "root_skip.jpg"));
+        assert!(conflicts_cancel.iter().any(|c| c.source_name == r"sub\nested_dup.jpg"));
+        cleanup_staged_files(&[stage_cancel.clone()]);
+        assert!(!Path::new(&stage_cancel).exists());
+        assert_eq!(fs::read(target.join("root_dup.jpg")).unwrap(), b"old-root-dup");
+        assert!(!target.join("root_new.jpg").exists());
+
+        // 2. Commit path: replace root_dup, skip root_skip, keep_both sub\nested_dup
+        let commit_res = extract_archives(&[zip_path.to_string_lossy().into_owned()], false).unwrap();
+        let (stage_dir, conflicts) = match commit_res {
+            ExtractResult::Conflict { stage_dir, conflicts, .. } => (stage_dir, conflicts),
+            ExtractResult::Done { .. } => panic!("Expected ExtractResult::Conflict"),
+        };
+        let mut res_map = HashMap::new();
+        for c in &conflicts {
+            let choice = match c.source_name.as_str() {
+                "root_dup.jpg" => "replace",
+                "root_skip.jpg" => "skip",
+                r"sub\nested_dup.jpg" => "keep_both",
+                _ => "keep_both",
+            };
+            res_map.insert(c.source_path.to_lowercase(), choice.to_string());
+        }
+        let moved = commit_staged_extract(Path::new(&stage_dir), &target, Some(&res_map)).unwrap();
+        assert_eq!(moved, 4);
+        assert!(!Path::new(&stage_dir).exists());
+        assert_eq!(fs::read(target.join("root_dup.jpg")).unwrap(), b"new-root-dup");
+        assert_eq!(fs::read(target.join("root_skip.jpg")).unwrap(), b"old-root-skip");
+        assert_eq!(fs::read(target.join("root_new.jpg")).unwrap(), b"fresh-root");
+        assert_eq!(fs::read(target.join("sub").join("nested_dup.jpg")).unwrap(), b"old-nested-dup");
+        assert_eq!(fs::read(target.join("sub").join("nested_dup (2).jpg")).unwrap(), b"new-nested-dup");
+        assert_eq!(fs::read(target.join("sub").join("nested_new.jpg")).unwrap(), b"fresh-nested");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_rename_batch_preserves_extensions_skips_external_collisions_and_supports_swap() {
+        let root = make_temp_dir("rename_batch");
+        // External file already occupies `Trip (1).jpg` -> batch must skip to (2), (3), (4)
+        let external = root.join("Trip (1).jpg");
+        let f1 = root.join("old1.jpg");
+        let f2 = root.join("old2.png");
+        let d3 = root.join("old_dir");
+        fs::write(&external, b"ext").unwrap();
+        fs::write(&f1, b"one").unwrap();
+        fs::write(&f2, b"two").unwrap();
+        fs::create_dir(&d3).unwrap();
+
+        let pairs = rename_batch(
+            &[
+                f1.to_string_lossy().into_owned(),
+                f2.to_string_lossy().into_owned(),
+                d3.to_string_lossy().into_owned(),
+            ],
+            "Trip",
+        )
+        .unwrap();
+        assert_eq!(pairs.len(), 3);
+        assert_eq!(Path::new(&pairs[0].1).file_name().unwrap(), "Trip (2).jpg");
+        // .png extension doesn't collide with Trip (1).jpg so it gets Trip (1).png
+        assert_eq!(Path::new(&pairs[1].1).file_name().unwrap(), "Trip (1).png");
+        assert_eq!(Path::new(&pairs[2].1).file_name().unwrap(), "Trip (1)");
+        assert_eq!(fs::read(&external).unwrap(), b"ext");
+        assert_eq!(fs::read(&pairs[0].1).unwrap(), b"one");
+        assert_eq!(fs::read(&pairs[1].1).unwrap(), b"two");
+        assert!(Path::new(&pairs[2].1).is_dir());
+
+        // Now rename all 3 jpg/png files back to `Trip` where `Trip (1).jpg` is inside the batch (2-phase swap)
+        let swap_pairs = rename_batch(
+            &[
+                pairs[0].1.clone(),
+                external.to_string_lossy().into_owned(),
+            ],
+            "Trip",
+        )
+        .unwrap();
+        assert_eq!(Path::new(&swap_pairs[0].1).file_name().unwrap(), "Trip (1).jpg");
+        assert_eq!(Path::new(&swap_pairs[1].1).file_name().unwrap(), "Trip (2).jpg");
+        assert_eq!(fs::read(&swap_pairs[0].1).unwrap(), b"one");
+        assert_eq!(fs::read(&swap_pairs[1].1).unwrap(), b"ext");
 
         let _ = fs::remove_dir_all(&root);
     }

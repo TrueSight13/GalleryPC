@@ -69,7 +69,7 @@ const SORT_FIELD_KEYS: readonly SortField[] = [
 function DensityIcon({ cols }: { cols: number }) {
   if (cols === 12) {
     return (
-      <svg viewBox="0 0 16 16" className="h-[18px] w-[18px] fill-current">
+      <svg viewBox="0 0 16 16" className="h-[15px] w-[15px] fill-current">
         {[1, 5, 9, 13].map((y) =>
           [1, 5, 9, 13].map((x) => (
             <rect key={`${x}-${y}`} x={x} y={y} width="2.2" height="2.2" rx="0.4" />
@@ -80,7 +80,7 @@ function DensityIcon({ cols }: { cols: number }) {
   }
   if (cols === 8) {
     return (
-      <svg viewBox="0 0 16 16" className="h-[18px] w-[18px] fill-current">
+      <svg viewBox="0 0 16 16" className="h-[15px] w-[15px] fill-current">
         {[1.5, 6.2, 10.9].map((y) =>
           [1.5, 6.2, 10.9].map((x) => (
             <rect key={`${x}-${y}`} x={x} y={y} width="3.5" height="3.5" rx="0.6" />
@@ -91,7 +91,7 @@ function DensityIcon({ cols }: { cols: number }) {
   }
   if (cols === 4) {
     return (
-      <svg viewBox="0 0 16 16" className="h-[18px] w-[18px] fill-none stroke-current stroke-[1.5]">
+      <svg viewBox="0 0 16 16" className="h-[15px] w-[15px] fill-none stroke-current stroke-[1.5]">
         <rect x="2" y="2" width="5" height="5" rx="0.8" />
         <rect x="9" y="2" width="5" height="5" rx="0.8" />
         <rect x="2" y="9" width="5" height="5" rx="0.8" />
@@ -100,7 +100,7 @@ function DensityIcon({ cols }: { cols: number }) {
     );
   }
   return (
-    <svg viewBox="0 0 16 16" className="h-[18px] w-[18px] fill-none stroke-current stroke-[1.4]">
+    <svg viewBox="0 0 16 16" className="h-[15px] w-[15px] fill-none stroke-current stroke-[1.4]">
       <rect x="1.5" y="2" width="7.2" height="5" rx="0.8" />
       <rect x="10.5" y="2" width="4" height="5" rx="0.8" />
       <rect x="1.5" y="9" width="4.2" height="5" rx="0.8" />
@@ -851,13 +851,13 @@ export function Toolbar() {
       )}
 
       {/* Row 2: Compact Selection Bar (when selected) + 4-icon Grid Density Strip */}
-      <div className="flex min-h-10 items-center justify-end gap-3 px-5 pb-1.5">
+      <div className="flex h-10 items-center justify-end gap-2 px-5 pb-1.5">
         {selectedArray.length > 0 && (
-          <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2 rounded-xl bg-[#0072DE]/10 px-3.5 py-1.5 text-[13px] dark:bg-blue-500/15">
-            <span className="font-medium text-[#0072DE] dark:text-blue-300">
+          <div className="no-scrollbar flex min-w-0 flex-1 flex-nowrap items-center justify-between gap-2 overflow-x-auto rounded-xl bg-[#0072DE]/10 px-2.5 py-1 text-[12px] dark:bg-blue-500/15">
+            <span className="shrink-0 whitespace-nowrap font-medium text-[#0072DE] dark:text-blue-300">
               {t.toolbar.selectedCount}: {selectedArray.length} {t.toolbar.itemsUnit}
             </span>
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex shrink-0 flex-nowrap items-center gap-0.5">
               <button
                 type="button"
                 onClick={async () => {
@@ -866,9 +866,9 @@ export function Toolbar() {
                     t.toasts.copied.replace("{count}", String(selectedArray.length)),
                   );
                 }}
-                className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium text-neutral-800 hover:bg-white/70 dark:text-neutral-100 dark:hover:bg-white/10"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 font-medium text-neutral-800 hover:bg-white/70 dark:text-neutral-100 dark:hover:bg-white/10"
               >
-                <Copy className="h-4 w-4" />
+                <Copy className="h-3.5 w-3.5" />
                 <span>{t.actions.copyShort}</span>
               </button>
               <button
@@ -879,18 +879,18 @@ export function Toolbar() {
                     t.toasts.cut.replace("{count}", String(selectedArray.length)),
                   );
                 }}
-                className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium text-neutral-800 hover:bg-white/70 dark:text-neutral-100 dark:hover:bg-white/10"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 font-medium text-neutral-800 hover:bg-white/70 dark:text-neutral-100 dark:hover:bg-white/10"
               >
-                <Scissors className="h-4 w-4" />
+                <Scissors className="h-3.5 w-3.5" />
                 <span>{t.actions.cutShort}</span>
               </button>
               <button
                 type="button"
                 onClick={() => void toggleFavoritePaths(selectedArray, anyUnfavorited)}
-                className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium text-neutral-800 hover:bg-white/70 dark:text-neutral-100 dark:hover:bg-white/10"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 font-medium text-neutral-800 hover:bg-white/70 dark:text-neutral-100 dark:hover:bg-white/10"
               >
                 <Heart
-                  className={`h-4 w-4 ${anyUnfavorited ? "text-rose-500" : ""}`}
+                  className={`h-3.5 w-3.5 ${anyUnfavorited ? "text-rose-500" : ""}`}
                 />
                 <span>{anyUnfavorited ? t.actions.favorite : t.actions.unfavorite}</span>
               </button>
@@ -915,24 +915,24 @@ export function Toolbar() {
                   }
                   setConfirmDelete({ kind: "recycle", paths: selectedArray });
                 }}
-                className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium text-rose-600 hover:bg-rose-500/15 dark:text-rose-400"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 font-medium text-rose-600 hover:bg-rose-500/15 dark:text-rose-400"
               >
-                <Trash2 className="h-4 w-4" />
+                <Trash2 className="h-3.5 w-3.5" />
                 <span>{t.actions.deleteShort}</span>
               </button>
               <button
                 type="button"
                 onClick={clearSelection}
-                className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-neutral-500 hover:bg-white/60 dark:text-neutral-400 dark:hover:bg-white/10"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-neutral-500 hover:bg-white/60 dark:text-neutral-400 dark:hover:bg-white/10"
               >
-                <X className="h-4 w-4" />
+                <X className="h-3.5 w-3.5" />
                 <span>{t.actions.clearSelection}</span>
               </button>
             </div>
           </div>
         )}
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-0.5">
           {DENSITY_PRESETS.map((preset) => {
             const isActive = activePresetCols === preset.cols;
             return (
@@ -945,7 +945,7 @@ export function Toolbar() {
                     ? "Justified (4)"
                     : `${preset.cols} ${t.toolbar.columns}`
                 }
-                className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${
+                className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
                   isActive
                     ? "text-[#0072DE] dark:text-blue-400"
                     : "text-neutral-400 hover:bg-black/[0.04] hover:text-neutral-700 dark:text-neutral-500 dark:hover:bg-white/[0.06] dark:hover:text-neutral-300"

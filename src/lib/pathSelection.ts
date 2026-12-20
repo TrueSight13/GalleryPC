@@ -66,3 +66,30 @@ export function computeRangeSelection(
     focusPath: targetPath,
   };
 }
+
+export interface PathNameEntry {
+  path: string;
+  name: string;
+}
+
+export function orderSelectedEntries(
+  selectedPaths: ReadonlySet<string>,
+  archives: readonly PathNameEntry[],
+  subfolders: readonly PathNameEntry[],
+  items: readonly PathNameEntry[],
+  includeSubfolders: boolean,
+): PathNameEntry[] {
+  const out: PathNameEntry[] = [];
+  for (const a of archives) {
+    if (selectedPaths.has(a.path)) out.push(a);
+  }
+  if (includeSubfolders) {
+    for (const s of subfolders) {
+      if (selectedPaths.has(s.path)) out.push(s);
+    }
+  }
+  for (const it of items) {
+    if (selectedPaths.has(it.path)) out.push(it);
+  }
+  return out;
+}

@@ -33,6 +33,7 @@ export function ActionModals() {
   );
 
   const renamePath = useGalleryStore((s) => s.renamePath);
+  const renameBatch = useGalleryStore((s) => s.renameBatch);
   const createFolderIn = useGalleryStore((s) => s.createFolderIn);
   const deletePaths = useGalleryStore((s) => s.deletePaths);
   const removeFolder = useGalleryStore((s) => s.removeFolder);
@@ -81,11 +82,26 @@ export function ActionModals() {
 
   useEffect(() => {
     if (!renameTarget) return;
-    setNameInput(renameTarget.currentName);
+    const isBatch = Boolean(renameTarget.paths && renameTarget.paths.length > 1);
+    const initial = (() => {
+      if (!isBatch) return renameTarget.currentName;
+      const name = renameTarget.currentName;
+      const isFolder = useGalleryStore
+        .getState()
+        .subfolders.some((s) => s.path === renameTarget.path);
+      const dot = !isFolder ? name.lastIndexOf(".") : -1;
+      const stem = dot > 0 ? name.slice(0, dot) : name;
+      return stem.replace(/\s*\(\d+\)$/, "") || stem;
+    })();
+    setNameInput(initial);
     const id = window.requestAnimationFrame(() => {
       const el = renameInputRef.current;
       if (!el) return;
       el.focus();
+      if (isBatch) {
+        el.select();
+        return;
+      }
       const name = renameTarget.currentName;
       const dot = name.lastIndexOf(".");
       const isFolder = useGalleryStore
@@ -210,8 +226,24 @@ export function ActionModals() {
 
   return (
     <>
-      {/* Rename Modal (F2) */}
-      {renameTarget && (
+      {/* Rename Modal (F2 — Single & Batch) */}
+      {renameTarget && (() => {
+        const isBatch = Boolean(renameTarget.paths && renameTarget.paths.length > 1);
+        const batchPaths = renameTarget.paths ?? [];
+        const batchCount = batchPaths.length;
+        const extOf = (p: string): string => {
+          if (subfolders.some((s) => s.path.toLowerCase() === p.toLowerCase())) {
+            return "";
+          }
+          const base = p.split(/[\\/]/).pop() ?? "";
+          const dot = base.lastIndexOf(".");
+          return dot > 0 ? base.slice(dot) : "";
+        };
+        const trimmedPreview = nameInput.trim() || "Name";
+        const previewText = isBatch
+          ? `${trimmedPreview} (1)${extOf(batchPaths[0])}, ${trimmedPreview} (2)${extOf(batchPaths[1] ?? batchPaths[0])}${batchCount > 2 ? ", ..." : ""}`
+          : "";
+        return (
         <div
           className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
           onClick={() => setRenameTarget(null)}
@@ -221,9 +253,17 @@ export function ActionModals() {
             onSubmit={async (e) => {
               e.preventDefault();
               try {
-                await renamePath(renameTarget.path, nameInput);
-                setRenameTarget(null);
-                showToast(t.toasts.renamed);
+                if (isBatch) {
+                  const count = await renameBatch(batchPaths, nameInput);
+                  setRenameTarget(null);
+                  showToast(
+                    t.toasts.batchRenamed.replace("{count}", String(count)),
+                  );
+                } else {
+                  await renamePath(renameTarget.path, nameInput);
+                  setRenameTarget(null);
+                  showToast(t.toasts.renamed);
+                }
               } catch (err) {
                 showToast(String(err), "error");
               }
@@ -232,7 +272,9 @@ export function ActionModals() {
           >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold text-neutral-900 dark:text-neutral-100">
-                {t.dialogs.renameTitle}
+                {isBatch
+                  ? t.dialogs.batchRenameTitle.replace("{count}", String(batchCount))
+                  : t.dialogs.renameTitle}
               </h3>
               <button
                 type="button"
@@ -243,7 +285,7 @@ export function ActionModals() {
               </button>
             </div>
             <label className="mt-4 block text-xs text-neutral-500 dark:text-neutral-400">
-              {t.dialogs.renameLabel}
+              {isBatch ? t.dialogs.batchRenameLabel : t.dialogs.renameLabel}
             </label>
             <input
               ref={renameInputRef}
@@ -253,6 +295,12 @@ export function ActionModals() {
               onChange={(e) => setNameInput(e.target.value)}
               className="mt-1.5 w-full rounded-2xl border border-neutral-200 bg-neutral-50 px-3.5 py-2.5 text-sm text-neutral-900 focus:border-blue-500 focus:outline-none dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-100"
             />
+            {isBatch && (
+              <p className="mt-2 truncate rounded-xl bg-neutral-100 px-3 py-1.5 text-[11px] text-neutral-600 dark:bg-neutral-800/80 dark:text-neutral-300">
+                <span className="font-semibold">{t.dialogs.batchRenamePreview}</span>{" "}
+                <span className="font-mono">{previewText}</span>
+              </p>
+            )}
             <div className="mt-5 flex justify-end gap-2">
               <button
                 type="button"
@@ -270,7 +318,8 @@ export function ActionModals() {
             </div>
           </form>
         </div>
-      )}
+        );
+      })()}
 
       {/* New Subfolder Modal (Ctrl+Shift+N) */}
       {newFolderParent && (

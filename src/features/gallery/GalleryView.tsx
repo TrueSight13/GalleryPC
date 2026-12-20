@@ -30,6 +30,7 @@ import {
   type GridArrowKey,
   resolveTypeAheadStep,
 } from "@/lib/typeAhead";
+import { computeRowTopOffset, findSurvivingAnchorPath } from "@/lib/viewportAnchor";
 import {
   DEFAULT_SECTION_COLLAPSE,
   getViewSortKey,
@@ -38,7 +39,56 @@ import {
   useAppStore,
 } from "@/stores/appStore";
 import { useGalleryStore } from "@/stores/galleryStore";
-import { buildVirtualRows } from "./buildVirtualRows";
+import { buildVirtualRows, type VirtualRow } from "./buildVirtualRows";
+
+function getFirstPathInRow(
+  row: VirtualRow | undefined,
+  items: readonly MediaItem[],
+): string | null {
+  if (!row) return null;
+  if (row.kind === "mediaRow" || row.kind === "justifiedRow") {
+    return row.items[0]?.item.path ?? null;
+  }
+  if (row.kind === "subfolderRow") {
+    return row.folders[0]?.path ?? null;
+  }
+  if (row.kind === "zipRow") {
+    return row.archives[0]?.path ?? null;
+  }
+  if (row.kind === "groupHeader") {
+    return items[row.startIndex]?.path ?? null;
+  }
+  if (row.kind === "zipHeader" || row.kind === "subfolderHeader") {
+    return row.itemPaths[0] ?? null;
+  }
+  if (row.kind === "contentHeader") {
+    return items[0]?.path ?? null;
+  }
+  return null;
+}
+
+function findRowIndexForPath(rows: readonly VirtualRow[], targetPath: string): number {
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (r.kind === "mediaRow" || r.kind === "justifiedRow") {
+      if (r.items.some((entry) => entry.item.path === targetPath)) return i;
+    } else if (r.kind === "subfolderRow") {
+      if (r.folders.some((f) => f.path === targetPath)) return i;
+    } else if (r.kind === "zipRow") {
+      if (r.archives.some((a) => a.path === targetPath)) return i;
+    }
+  }
+  return -1;
+}
+
+function areOrdersEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 interface GalleryViewProps {
   onAddFolderClick: () => void;
@@ -63,6 +113,9 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
   const setColumnCount = useAppStore((s) => s.setColumnCount);
   const groupByDate = useAppStore((s) => s.groupByDate);
   const sortField = useAppStore((s) => s.sortField);
+  const sortDirection = useAppStore((s) => s.sortDirection);
+  const recursiveFolderView = useAppStore((s) => s.recursiveFolderView);
+  const searchQuery = useAppStore((s) => s.searchQuery);
   const dateAxis = useAppStore((s) => s.dateAxis);
   const groupGranularity = useAppStore((s) => s.groupGranularity);
   const showFilenames = useAppStore((s) => s.showFilenames);
@@ -105,6 +158,19 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const scrollRestorePendingForRef = useRef<number | null>(null);
+  const viewportAnchorRef = useRef<{
+    contextKey: string;
+    order: string[];
+    anchorIndex: number;
+    offsetInRow: number;
+    scrollTop: number;
+  } | null>(null);
+  const prevLayoutMetricsRef = useRef<{
+    mediaRowHeight: number;
+    subfolderRowHeight: number;
+    isJustified: boolean;
+    innerWidth: number;
+  } | null>(null);
   const marqueeDraggedRef = useRef(false);
   const marqueeRef = useRef<MarqueeBox | null>(null);
   const wheelLastStepRef = useRef(0);
@@ -242,11 +308,8 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
     ],
   );
 
-  const rowVirtualizer = useVirtualizer({
-    count: rows.length,
-    getScrollElement: () => scrollRef.current,
-    estimateSize: (idx) => {
-      const row = rows[idx];
+  const getRowHeight = useCallback(
+    (row: VirtualRow | undefined, idx: number): number => {
       if (!row) return mediaRowHeight;
       if (row.kind === "zipHeader") return 34;
       if (row.kind === "zipRow") return subfolderRowHeight;
@@ -258,20 +321,15 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
       if (row.kind === "justifiedRow") return row.rowHeight;
       return mediaRowHeight;
     },
+    [mediaRowHeight, subfolderRowHeight, archives.length, subfolders.length],
+  );
+
+  const rowVirtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: (idx) => getRowHeight(rows[idx], idx),
     overscan: 3,
   });
-
-  // Measure virtual rows synchronously before paint to prevent 1-frame jump on column zoom
-  useLayoutEffect(() => {
-    rowVirtualizer.measure();
-    const ratio = pendingScrollRatioRef.current;
-    const el = scrollRef.current;
-    if (ratio !== null && el) {
-      pendingScrollRatioRef.current = null;
-      const maxScroll = Math.max(0, rowVirtualizer.getTotalSize() - el.clientHeight);
-      el.scrollTop = Math.round(ratio * maxScroll);
-    }
-  }, [mediaRowHeight, subfolderRowHeight, isJustified, innerWidth, rows, rowVirtualizer]);
 
   // Flatten visible selectable items across open sections (Zips -> Subfolders -> Contents)
   const typeAheadCandidates = useMemo(
@@ -282,6 +340,128 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
     () => typeAheadCandidates.map((c) => c.path),
     [typeAheadCandidates],
   );
+
+  const anchorContextKey = `${viewKey}|${sortField}|${sortDirection}|${recursiveFolderView ? 1 : 0}|${searchQuery}|${effectiveGroupByDate ? 1 : 0}|${dateAxis}|${groupGranularity}|${collapsedSections.zips ? 1 : 0}|${collapsedSections.subfolders ? 1 : 0}|${collapsedSections.contents ? 1 : 0}`;
+
+  const captureViewportAnchor = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el || rows.length === 0 || visibleOrder.length === 0) {
+      viewportAnchorRef.current = null;
+      return;
+    }
+    const scrollTop = el.scrollTop;
+    let anchorRowIdx = 0;
+    let offsetInRow = 0;
+    const vItems = rowVirtualizer.getVirtualItems();
+    const firstVisible = vItems.find((v) => v.end > scrollTop + 1);
+    if (firstVisible) {
+      anchorRowIdx = firstVisible.index;
+      offsetInRow = Math.max(0, scrollTop - firstVisible.start);
+    } else {
+      let acc = 0;
+      for (let i = 0; i < rows.length; i++) {
+        const h = getRowHeight(rows[i], i);
+        if (acc + h > scrollTop + 1 || i === rows.length - 1) {
+          anchorRowIdx = i;
+          offsetInRow = Math.max(0, scrollTop - acc);
+          break;
+        }
+        acc += h;
+      }
+    }
+    const firstPath = getFirstPathInRow(rows[anchorRowIdx], items);
+    const anchorIndex = firstPath ? visibleOrder.indexOf(firstPath) : 0;
+    viewportAnchorRef.current = {
+      contextKey: anchorContextKey,
+      order: visibleOrder,
+      anchorIndex: anchorIndex >= 0 ? anchorIndex : 0,
+      offsetInRow,
+      scrollTop,
+    };
+  }, [rows, visibleOrder, rowVirtualizer, getRowHeight, items, anchorContextKey]);
+
+  // Measure virtual rows synchronously before paint; preserve ratio on zoom and surviving anchor on in-place deletion
+  useLayoutEffect(() => {
+    rowVirtualizer.measure();
+    const el = scrollRef.current;
+    const ratio = pendingScrollRatioRef.current;
+    const prevMetrics = prevLayoutMetricsRef.current;
+    const layoutMetricsUnchanged =
+      prevMetrics !== null &&
+      prevMetrics.mediaRowHeight === mediaRowHeight &&
+      prevMetrics.subfolderRowHeight === subfolderRowHeight &&
+      prevMetrics.isJustified === isJustified &&
+      prevMetrics.innerWidth === innerWidth;
+    prevLayoutMetricsRef.current = {
+      mediaRowHeight,
+      subfolderRowHeight,
+      isJustified,
+      innerWidth,
+    };
+
+    if (ratio !== null && el) {
+      pendingScrollRatioRef.current = null;
+      const maxScroll = Math.max(0, rowVirtualizer.getTotalSize() - el.clientHeight);
+      el.scrollTop = Math.round(ratio * maxScroll);
+      if (currentEntryId > 0) {
+        navScrollPositions.set(currentEntryId, el.scrollTop);
+      }
+      captureViewportAnchor();
+      return;
+    }
+
+    if (
+      layoutMetricsUnchanged &&
+      scrollRestorePendingForRef.current === null &&
+      el
+    ) {
+      const prev = viewportAnchorRef.current;
+      if (
+        prev &&
+        prev.contextKey === anchorContextKey &&
+        prev.scrollTop > 0 &&
+        visibleOrder.length > 0 &&
+        !areOrdersEqual(prev.order, visibleOrder)
+      ) {
+        const nextPathSet = new Set(visibleOrder);
+        const surviving = findSurvivingAnchorPath(
+          prev.order,
+          prev.anchorIndex,
+          nextPathSet,
+        );
+        if (surviving) {
+          const targetRowIdx = findRowIndexForPath(rows, surviving);
+          if (targetRowIdx >= 0) {
+            const rowTop = computeRowTopOffset(rows, targetRowIdx, getRowHeight);
+            const totalHeight = computeRowTopOffset(rows, rows.length, getRowHeight);
+            const maxScroll = Math.max(0, totalHeight - el.clientHeight);
+            const nextTop = Math.max(
+              0,
+              Math.min(maxScroll, Math.round(rowTop + prev.offsetInRow)),
+            );
+            el.scrollTop = nextTop;
+            if (currentEntryId > 0) {
+              navScrollPositions.set(currentEntryId, nextTop);
+            }
+          }
+        }
+      }
+    }
+
+    captureViewportAnchor();
+  }, [
+    mediaRowHeight,
+    subfolderRowHeight,
+    isJustified,
+    innerWidth,
+    rows,
+    visibleOrder,
+    anchorContextKey,
+    currentEntryId,
+    rowVirtualizer,
+    getRowHeight,
+    captureViewportAnchor,
+  ]);
   const typeAheadBufferRef = useRef("");
   const typeAheadCyclingRef = useRef(false);
   const typeAheadTimerRef = useRef<number | null>(null);
@@ -307,8 +487,9 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
       if (scrollRef.current) {
         scrollRef.current.scrollTop = savedTop;
       }
+      captureViewportAnchor();
     }
-  }, [currentEntryId, loading, rows.length]);
+  }, [currentEntryId, loading, rows.length, captureViewportAnchor]);
 
   // Keep grid scrolled in sync when stepping through items inside Quickpeek
   useEffect(() => {
@@ -902,6 +1083,7 @@ export function GalleryView({ onAddFolderClick }: GalleryViewProps) {
           if (scrollRestorePendingForRef.current === null && currentEntryId > 0) {
             navScrollPositions.set(currentEntryId, e.currentTarget.scrollTop);
           }
+          captureViewportAnchor();
         }}
         onMouseDown={(e) => {
           if (e.button !== 0) return;

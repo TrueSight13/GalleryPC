@@ -13,12 +13,15 @@ import {
   type ConflictResolutionChoice,
   fileCheckConflicts,
   fileCleanupStaged,
+  fileCommitExtractStage,
   fileCreateFolder,
   fileDelete,
   fileExtractArchives,
   fileMoveOrCopy,
   fileRename,
+  fileRenameBatch,
   getAppInfo,
+  getUndoState,
   isTauriEnv,
   listFolderChildren,
   listSiblingMedia,
@@ -27,12 +30,16 @@ import {
   type MediaItem,
   queryMedia,
   queryTempFolder,
+  redoLastAction,
   removeWatchedFolder,
   reorderWatchedFolders,
   rescanFolders,
   type ScanProgress,
   type SubfolderNode,
   toggleFavorite,
+  type UndoRedoOutcome,
+  undoLastAction,
+  type UndoState,
   type WatchedFolder,
 } from "@/lib/tauri";
 import { useAppStore } from "@/stores/appStore";
@@ -102,11 +109,21 @@ export interface PendingFolderDrop {
 }
 
 export interface PendingConflictBatch {
-  kind: "paste" | "move_or_copy" | "web_drop";
+  kind: "paste" | "move_or_copy" | "web_drop" | "extract";
   sourcePaths: string[];
   targetDir: string;
   isMove: boolean;
   conflicts: ConflictEntry[];
+  stageDir?: string;
+  remainingArchives?: string[];
+  extractPassword?: string | null;
+  totalArchives?: number;
+}
+
+export interface RenameTarget {
+  path: string;
+  currentName: string;
+  paths?: string[];
 }
 
 export interface PendingExtractPassword {
@@ -149,7 +166,7 @@ interface GalleryState {
   looseFileMode: boolean;
   tempFolderRoot: string | null;
   contextMenu: ContextMenuState | null;
-  renameTarget: { path: string; currentName: string } | null;
+  renameTarget: RenameTarget | null;
   newFolderParent: string | null;
   confirmDelete: PendingDeleteRequest | null;
   folderPicker: FolderPickerMode;
@@ -167,11 +184,13 @@ interface GalleryState {
   nativePinDropOver: boolean;
   folderDrag: FolderDragState | null;
   toast: ToastMessage | null;
+  undoState: UndoState;
+  undoBusy: boolean;
 
   showToast: (text: string, tone?: "info" | "error") => void;
   loadAppVersion: () => Promise<void>;
   refreshFolders: () => Promise<void>;
-  refreshQuery: () => Promise<void>;
+  refreshQuery: (opts?: { silent?: boolean }) => Promise<void>;
   toggleFolderExpanded: (folderPath: string) => Promise<void>;
   expandAllThisPcFolders: () => Promise<void>;
   collapseAllThisPcFolders: () => void;
@@ -207,7 +226,7 @@ interface GalleryState {
   openTempFolderInNewTab: (folderPath: string) => void;
   clearTempFolder: () => void;
   setContextMenu: (menu: ContextMenuState | null) => void;
-  setRenameTarget: (target: { path: string; currentName: string } | null) => void;
+  setRenameTarget: (target: RenameTarget | null) => void;
   setNewFolderParent: (parent: string | null) => void;
   setConfirmDelete: (req: PendingDeleteRequest | null) => void;
   setFolderPicker: (mode: FolderPickerMode) => void;
@@ -238,8 +257,12 @@ interface GalleryState {
   pasteInto: (targetDir?: string) => Promise<number | null>;
   toggleFavoritePaths: (paths: string[], nextFav: boolean) => Promise<void>;
   renamePath: (oldPath: string, newName: string) => Promise<void>;
+  renameBatch: (paths: string[], baseName: string) => Promise<number>;
   createFolderIn: (parentDir: string, name: string) => Promise<void>;
   deletePaths: (paths: string[], permanent: boolean) => Promise<void>;
+  syncUndoState: () => Promise<void>;
+  undoAction: () => Promise<UndoRedoOutcome | null>;
+  redoAction: () => Promise<UndoRedoOutcome | null>;
   extractArchivePaths: (
     paths: string[],
     intoSubfolder: boolean,
@@ -306,6 +329,13 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
   nativePinDropOver: false,
   folderDrag: null,
   toast: null,
+  undoState: {
+    canUndo: false,
+    undoKind: null,
+    canRedo: false,
+    redoKind: null,
+  },
+  undoBusy: false,
 
   showToast: (text, tone = "info") => {
     const id = Date.now();
@@ -360,7 +390,7 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
     set({ folders, folderChildren: nextChildren });
   },
 
-  refreshQuery: async () => {
+  refreshQuery: async (opts) => {
     if (get().looseFileMode) return;
     const mySeq = ++querySeq;
     const app = useAppStore.getState();
@@ -382,7 +412,9 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
       set({ tempFolderRoot: isTempFolder ? tempFolderRoot : null });
     }
 
-    set({ loading: true });
+    if (!opts?.silent) {
+      set({ loading: true });
+    }
     try {
       const queryPayload = {
         view: app.activeNav,
@@ -960,8 +992,12 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
   setPendingFolderDrop: (pendingFolderDrop) => set({ pendingFolderDrop }),
   setPendingConflict: (pendingConflict) => {
     const prev = get().pendingConflict;
-    if (prev && prev.kind === "web_drop" && prev !== pendingConflict) {
-      void fileCleanupStaged(prev.sourcePaths);
+    if (prev && prev !== pendingConflict) {
+      if (prev.kind === "web_drop" && prev.sourcePaths.length > 0) {
+        void fileCleanupStaged(prev.sourcePaths);
+      } else if (prev.kind === "extract" && prev.stageDir) {
+        void fileCleanupStaged([prev.stageDir]);
+      }
     }
     set({ pendingConflict });
   },
@@ -969,6 +1005,23 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
     set({ pendingExtractPassword }),
   executeResolvedConflict: async (batch, resolutions) => {
     set({ pendingConflict: null });
+    if (batch.kind === "extract" && batch.stageDir) {
+      const moved = await fileCommitExtractStage(
+        batch.stageDir,
+        batch.targetDir,
+        resolutions,
+      );
+      await get().refreshFolders();
+      await get().refreshQuery({ silent: true });
+      if (batch.remainingArchives && batch.remainingArchives.length > 0) {
+        await get().extractArchivePaths(
+          batch.remainingArchives,
+          false,
+          batch.extractPassword ?? undefined,
+        );
+      }
+      return moved;
+    }
     if (batch.kind === "paste") {
       const res = await clipboardPaste(batch.targetDir, resolutions);
       if (res.isCut) {
@@ -976,6 +1029,7 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
       }
       await get().refreshFolders();
       await get().refreshQuery();
+      void get().syncUndoState();
       return res.pastedPaths.length;
     }
     try {
@@ -990,6 +1044,7 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
       }
       await get().refreshFolders();
       await get().refreshQuery();
+      void get().syncUndoState();
       return moved.length;
     } finally {
       if (batch.kind === "web_drop") {
@@ -1053,6 +1108,7 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
     }
     await get().refreshFolders();
     await get().refreshQuery();
+    void get().syncUndoState();
     return res.pastedPaths.length;
   },
 
@@ -1153,19 +1209,67 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
     if (Object.keys(patch).length > 0) {
       set(patch);
     }
+    void get().syncUndoState();
+  },
+
+  renameBatch: async (paths, baseName) => {
+    const pairs = await fileRenameBatch(paths, baseName);
+    const app = useAppStore.getState();
+    for (const [oldP, newP] of pairs) {
+      if (oldP !== newP) {
+        app.updatePathAfterRename(oldP, newP);
+      }
+    }
+    await get().refreshFolders();
+    await get().refreshQuery({ silent: true });
+    if (pairs.length > 0) {
+      const after = get();
+      const newKeys = new Set(pairs.map(([, newP]) => newP.toLowerCase()));
+      const nextSel = new Set<string>();
+      for (const it of after.items) {
+        if (newKeys.has(it.path.toLowerCase())) nextSel.add(it.path);
+      }
+      for (const sf of after.subfolders) {
+        if (newKeys.has(sf.path.toLowerCase())) nextSel.add(sf.path);
+      }
+      for (const a of after.archives) {
+        if (newKeys.has(a.path.toLowerCase())) nextSel.add(a.path);
+      }
+      const firstNew = pairs[0][1];
+      const firstIdx = after.items.findIndex(
+        (it) => it.path.toLowerCase() === firstNew.toLowerCase(),
+      );
+      set({
+        selectedPaths: nextSel,
+        anchorPath: firstNew,
+        focusPath: firstNew,
+        anchorIndex: firstIdx >= 0 ? firstIdx : null,
+      });
+    }
+    void get().syncUndoState();
+    return pairs.length;
   },
 
   createFolderIn: async (parentDir, name) => {
     await fileCreateFolder(parentDir, name);
     await get().refreshFolders();
     await get().refreshQuery();
+    void get().syncUndoState();
   },
 
   deletePaths: async (paths, permanent) => {
     if (paths.length === 0) return;
     await fileDelete(paths, permanent);
+    const isDeleted = (candidate: string): boolean => {
+      const lower = candidate.toLowerCase();
+      if (deletedKeys.has(lower)) return true;
+      for (const root of paths) {
+        if (isWithinPath(candidate, root)) return true;
+      }
+      return false;
+    };
+    const deletedKeys = new Set(paths.map((p) => p.toLowerCase()));
     if (get().looseFileMode) {
-      const deletedKeys = new Set(paths.map((p) => p.toLowerCase()));
       const remaining = get().items.filter(
         (it) => !deletedKeys.has(it.path.toLowerCase()),
       );
@@ -1188,19 +1292,160 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
           await get().refreshQuery();
         }
       }
+      void get().syncUndoState();
       return;
     }
+
+    // Optimistic single-commit prune so viewport anchor stays locked before silent DB resync
+    const prev = get();
+    const nextItems = prev.items.filter((it) => !isDeleted(it.path));
+    const nextSubfolders = prev.subfolders.filter((sf) => !isDeleted(sf.path));
+    const nextArchives = prev.archives.filter((a) => !isDeleted(a.path));
+    const nextSelected = new Set<string>();
+    for (const p of prev.selectedPaths) {
+      if (!isDeleted(p)) nextSelected.add(p);
+    }
+    const nextCut = new Set<string>();
+    for (const p of prev.cutPaths) {
+      if (!isDeleted(p)) nextCut.add(p);
+    }
+    const nextAnchor =
+      prev.anchorPath && !isDeleted(prev.anchorPath) ? prev.anchorPath : null;
+    const nextFocus =
+      prev.focusPath && !isDeleted(prev.focusPath) ? prev.focusPath : null;
+    const nextLightbox =
+      prev.lightboxIndex === null
+        ? null
+        : nextItems.length === 0
+          ? null
+          : Math.min(prev.lightboxIndex, nextItems.length - 1);
+    const nextQuickLook =
+      prev.quickLookIndex === null
+        ? null
+        : nextItems.length === 0
+          ? null
+          : Math.min(prev.quickLookIndex, nextItems.length - 1);
+    const removedCount = prev.items.length - nextItems.length;
+
+    set({
+      items: nextItems,
+      subfolders: nextSubfolders,
+      archives: nextArchives,
+      totalCount: Math.max(0, prev.totalCount - removedCount),
+      selectedPaths: nextSelected,
+      cutPaths: nextCut,
+      anchorPath: nextSelected.size > 0 ? nextAnchor : null,
+      focusPath: nextSelected.size > 0 ? nextFocus : null,
+      anchorIndex: nextSelected.size > 0 ? prev.anchorIndex : null,
+      lightboxIndex: nextLightbox,
+      quickLookIndex: nextQuickLook,
+    });
+
     await get().refreshFolders();
-    await get().refreshQuery();
+    await get().refreshQuery({ silent: true });
+    void get().syncUndoState();
+  },
+
+  syncUndoState: async () => {
+    try {
+      const undoState = await getUndoState();
+      set({ undoState });
+    } catch {
+      // Ignore if backend unavailable
+    }
+  },
+
+  undoAction: async () => {
+    if (get().undoBusy) return null;
+    set({ undoBusy: true });
+    try {
+      const outcome = await undoLastAction();
+      if (!outcome) {
+        await get().syncUndoState();
+        return null;
+      }
+      set({ undoState: outcome.state });
+      const app = useAppStore.getState();
+      for (const [oldP, newP] of outcome.renamedPairs) {
+        if (oldP !== newP) {
+          app.updatePathAfterRename(oldP, newP);
+        }
+      }
+      if (get().looseFileMode && outcome.affectedPaths.length > 0) {
+        await get().openLooseFiles([outcome.affectedPaths[0]]);
+        return outcome;
+      }
+      await get().refreshFolders();
+      await get().refreshQuery({ silent: true });
+      if (get().lightboxIndex !== null && outcome.actionKind === "delete") {
+        const restoredKeys = new Set(
+          outcome.affectedPaths.map((p) => p.toLowerCase()),
+        );
+        const idx = get().items.findIndex((it) =>
+          restoredKeys.has(it.path.toLowerCase()),
+        );
+        if (idx >= 0) {
+          set({ lightboxIndex: idx });
+        }
+      }
+      return outcome;
+    } finally {
+      set({ undoBusy: false });
+    }
+  },
+
+  redoAction: async () => {
+    if (get().undoBusy) return null;
+    set({ undoBusy: true });
+    try {
+      const outcome = await redoLastAction();
+      if (!outcome) {
+        await get().syncUndoState();
+        return null;
+      }
+      set({ undoState: outcome.state });
+      const app = useAppStore.getState();
+      for (const [oldP, newP] of outcome.renamedPairs) {
+        if (oldP !== newP) {
+          app.updatePathAfterRename(oldP, newP);
+        }
+      }
+      if (get().looseFileMode && outcome.affectedPaths.length > 0) {
+        await get().openLooseFiles([outcome.affectedPaths[0]]);
+        return outcome;
+      }
+      await get().refreshFolders();
+      await get().refreshQuery({ silent: true });
+      return outcome;
+    } finally {
+      set({ undoBusy: false });
+    }
   },
 
   extractArchivePaths: async (paths, intoSubfolder, password) => {
     if (paths.length === 0) return true;
     try {
-      await fileExtractArchives(paths, intoSubfolder, password);
+      const res = await fileExtractArchives(paths, intoSubfolder, password);
+      if (res.status === "conflict") {
+        set({
+          pendingExtractPassword: null,
+          pendingConflict: {
+            kind: "extract",
+            sourcePaths: [],
+            targetDir: res.targetDir,
+            isMove: true,
+            conflicts: res.conflicts,
+            stageDir: res.stageDir,
+            remainingArchives: res.remainingArchives,
+            extractPassword: password ?? null,
+            totalArchives: paths.length,
+          },
+        });
+        return false;
+      }
       set({ pendingExtractPassword: null });
       await get().refreshFolders();
-      await get().refreshQuery();
+      await get().refreshQuery({ silent: true });
       return true;
     } catch (err) {
       const msg = String(err);
@@ -1256,6 +1501,7 @@ export const useGalleryStore = create<GalleryState>((set, get) => ({
     }
     await get().refreshFolders();
     await get().refreshQuery();
+    void get().syncUndoState();
     return true;
   },
 }));

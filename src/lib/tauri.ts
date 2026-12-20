@@ -240,6 +240,57 @@ export async function fileRename(oldPath: string, newName: string): Promise<stri
   return invoke<string>("file_rename", { oldPath, newName });
 }
 
+export async function fileRenameBatch(
+  paths: string[],
+  baseName: string,
+): Promise<[string, string][]> {
+  return invoke<[string, string][]>("file_rename_batch", { paths, baseName });
+}
+
+export type UndoActionKind =
+  | "delete"
+  | "rename"
+  | "move"
+  | "copy"
+  | "create_folder";
+
+export interface UndoState {
+  canUndo: boolean;
+  undoKind: UndoActionKind | null;
+  canRedo: boolean;
+  redoKind: UndoActionKind | null;
+}
+
+export interface UndoRedoOutcome {
+  actionKind: UndoActionKind;
+  count: number;
+  renamedPairs: [string, string][];
+  affectedPaths: string[];
+  state: UndoState;
+}
+
+const EMPTY_UNDO_STATE: UndoState = {
+  canUndo: false,
+  undoKind: null,
+  canRedo: false,
+  redoKind: null,
+};
+
+export async function getUndoState(): Promise<UndoState> {
+  if (!isTauriEnv()) return EMPTY_UNDO_STATE;
+  return invoke<UndoState>("get_undo_state");
+}
+
+export async function undoLastAction(): Promise<UndoRedoOutcome | null> {
+  if (!isTauriEnv()) return null;
+  return invoke<UndoRedoOutcome | null>("undo_last_action");
+}
+
+export async function redoLastAction(): Promise<UndoRedoOutcome | null> {
+  if (!isTauriEnv()) return null;
+  return invoke<UndoRedoOutcome | null>("redo_last_action");
+}
+
 export async function fileDelete(paths: string[], permanent: boolean): Promise<number> {
   return invoke<number>("file_delete", { paths, permanent });
 }
@@ -366,16 +417,40 @@ export async function winRegisterDefaultApp(): Promise<void> {
   return invoke<void>("win_register_default_app");
 }
 
+export type ExtractResult =
+  | { status: "done"; destinations: string[] }
+  | {
+      status: "conflict";
+      stageDir: string;
+      targetDir: string;
+      remainingArchives: string[];
+      conflicts: ConflictEntry[];
+    };
+
 export async function fileExtractArchives(
   paths: string[],
   intoSubfolder: boolean,
   password?: string | null,
-): Promise<string[]> {
-  if (!isTauriEnv() || paths.length === 0) return [];
-  return invoke<string[]>("file_extract_archives", {
+): Promise<ExtractResult> {
+  if (!isTauriEnv() || paths.length === 0) {
+    return { status: "done", destinations: [] };
+  }
+  return invoke<ExtractResult>("file_extract_archives", {
     paths,
     intoSubfolder,
     password: password ?? null,
+  });
+}
+
+export async function fileCommitExtractStage(
+  stageDir: string,
+  targetDir: string,
+  resolutions?: Record<string, ConflictResolutionChoice>,
+): Promise<number> {
+  return invoke<number>("file_commit_extract_stage", {
+    stageDir,
+    targetDir,
+    resolutions: resolutions ?? null,
   });
 }
 
